@@ -108,6 +108,28 @@ server {
             ngx.say('{"success":false,"message":"invalid tenant"}')
             return
           end
+          -- Validate the whole batch before opening the journal or mutating generations.
+          local selectors = payload.selectors or {}
+          if payload.scope ~= "everything" then
+            if type(selectors) ~= "table" or #selectors == 0 or #selectors > 100 then
+              ngx.status = 400
+              ngx.say('{"success":false,"message":"invalid selectors"}')
+              return
+            end
+            for _, selector in ipairs(selectors) do
+              if type(selector) ~= "table" or
+                 (selector.type ~= "path" and selector.type ~= "prefix") or
+                 type(selector.path) ~= "string" or selector.path:sub(1, 1) ~= "/" or
+                 (selector.query ~= nil and selector.query ~= cjson.null and type(selector.query) ~= "string") then
+                ngx.status = 400
+                ngx.say('{"success":false,"message":"invalid selector"}')
+                return
+              end
+              if selector.query == cjson.null or selector.query == "" then
+                selector.query = nil
+              end
+            end
+          end
           local now_token = tostring(ngx.now())
           local dict = ngx.shared.cwmcdn_purge
           local index_path = __PURGE_INDEX_PATH_JSON__
@@ -134,13 +156,6 @@ server {
           if payload.scope == "everything" then
             if not apply("everything", "") then return end
           else
-            local selectors = payload.selectors or {}
-            if type(selectors) ~= "table" or #selectors > 100 then
-              file:close()
-              ngx.status = 400
-              ngx.say('{"success":false,"message":"invalid selectors"}')
-              return
-            end
             for _, selector in ipairs(selectors) do
               if selector.type == "path" then
                 if not apply("path", selector.path .. (selector.query and ("?" .. selector.query) or "")) then return end

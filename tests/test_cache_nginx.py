@@ -114,3 +114,29 @@ def test_e2e():
         subprocess.call([
             "docker", "compose", "-f", "test_cache_nginx_compose.yaml", "down", "-v"
         ], cwd=os.path.join(os.path.dirname(__file__)))
+
+
+@pytest.mark.parametrize("query,expected", [("nil", "/a"), ("io.stdout", "/a"), ('""', "/a"), ('"x=1"', "/a?x=1"), ("false", None), ("42", None), ("{}", None)])
+def test_purge_query_runtime(cache_nginx_entrypoint, query, expected):
+    """Execute the generated handler; io.stdout models CJSON's truthy null userdata."""
+    import json
+    import shutil
+    lua = shutil.which("lua")
+    if not lua:
+        pytest.skip("Lua interpreter required")
+    conf = cache_nginx_entrypoint.get_default_conf({"TYPE": "cache", "ENABLE_PURGE_RUNTIME": "true", "CWMCDN_CACHE_ADMIN_TOKEN": "secret"})
+    handler = conf.split("content_by_lua_block {", 1)[1].split("\n        }", 1)[0]
+    setup = r'''local payload = {tenant="test", selectors={{type="path", path="/a", query=QUERY}}}
+local changes, opens = {}, 0
+package.preload["cjson.safe"] = function() return {null=io.stdout, decode=function() return payload end, encode=function() return "{}" end} end
+ngx = {req={read_body=function() end, get_body_data=function() return "{}" end}, var={http_authorization="Bearer secret"}, now=function() return 123 end, header={}, say=function() end, shared={cwmcdn_purge={set=function(_,key) changes[#changes+1]=key end}}}
+io.open = function() opens=opens+1; return {write=function() return true end, flush=function() return true end, close=function() end} end
+local function run()
+'''.replace("QUERY", query)
+    if expected is None:
+        setup = setup.replace("local changes, opens", 'table.insert(payload.selectors, 1, {type="path", path="/valid"})\nlocal changes, opens')
+        check = "assert(ngx.status == 400); assert(#changes == 0); assert(opens == 0)"
+    else:
+        check = 'assert(ngx.status == nil); assert(changes[1] == ' + json.dumps("test|path|" + expected) + ')'
+    result = subprocess.run([lua, "-"], input=setup + handler + "\nend\nrun()\n" + check, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
