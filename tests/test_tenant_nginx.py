@@ -1,10 +1,14 @@
+import hashlib
 import os
+import ssl
 import time
 import json
 import subprocess
 from glob import glob
+from pathlib import Path
 
 import pytest
+from urllib3 import HTTPSConnectionPool
 
 
 TEST_TENANT_NAME = "tenant1"
@@ -568,22 +572,21 @@ def test_main(tenant_nginx_entrypoint, tmpdir, extraenv, assertkwargs):
     assert_test_default_conf(tenant_nginx_entrypoint, default_conf, certs_path, nginx_resolver_config=nginx_resolver_config, **assertkwargs)
 
 
-def assert_curl_issuer(hostname, expected_output, expected_issuer, *args):
-    docker_host_addr = os.getenv("E2E_DOCKER_HOST_ADDR", "127.0.0.1")
-    p = subprocess.Popen([
-        "curl", "-kv",
-        "--resolve", f"{hostname}:58443:{docker_host_addr}",
-        "-H", f"Host: {hostname}",
-        f"https://{hostname}:58443",
-        *args
-    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert p.wait() == 0
-    assert p.stdout.read().decode().strip() == expected_output
-    issuer = None
-    for line in p.stderr.read().decode().splitlines():
-        if line.startswith('*  issuer: CN='):
-            issuer = line.strip().split('=')[1]
-    assert issuer == expected_issuer
+def assert_tenant_https(hostname, expected_body, method="GET"):
+    cert = Path(__file__).with_name(f"{hostname}.crt").read_text()
+    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest()
+    with HTTPSConnectionPool(
+        os.getenv("E2E_DOCKER_HOST_ADDR", "127.0.0.1"),
+        port=58443,
+        server_hostname=hostname,
+        cert_reqs=ssl.CERT_NONE,  # The self-signed test certificate is verified by fingerprint.
+        assert_fingerprint=fingerprint,
+        timeout=10,
+        retries=False,
+    ) as pool:
+        response = pool.request(method, "/", headers={"Host": hostname})
+        assert response.status == 200
+        assert response.data.decode().strip() == expected_body
 
 
 @pytest.mark.skipif(os.getenv("E2E") != "yes", reason="Set E2E=yes to run E2E tests")
@@ -617,10 +620,10 @@ def test_e2e(testconf):
             cmd.append("elasticsearch")
         subprocess.check_call(cmd, cwd=os.path.join(os.path.dirname(__file__)))
         time.sleep(5)
-        assert_curl_issuer("test1.example.com", "cache-router", "test1.example.com")
-        assert_curl_issuer("test2.aaa.bbb", "cache-router", "test2.aaa.bbb")
-        assert_curl_issuer("test1.example.com", "origin", "test1.example.com", "-X", "POST")
-        assert_curl_issuer("test2.aaa.bbb", "origin", "test2.aaa.bbb", "-X", "DELETE")
+        assert_tenant_https("test1.example.com", "cache-router")
+        assert_tenant_https("test2.aaa.bbb", "cache-router")
+        assert_tenant_https("test1.example.com", "origin", "POST")
+        assert_tenant_https("test2.aaa.bbb", "origin", "DELETE")
         docker_host_addr = os.getenv("E2E_DOCKER_HOST_ADDR", "localhost")
         assert subprocess.getstatusoutput(f"curl -s http://{docker_host_addr}:58080") == (0, "origin")
         assert subprocess.getstatusoutput(f"curl -s http://{docker_host_addr}:58080 -X POST") == (0, "origin")
