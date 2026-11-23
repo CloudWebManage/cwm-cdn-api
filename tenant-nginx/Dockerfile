@@ -1,13 +1,18 @@
-FROM ghcr.io/cloudwebmanage/cwm-iac-openresty:e20b995cdaf10a22146d2032fc90eec6d3eb1eb6
+FROM ghcr.io/cloudwebmanage/cwm-iac-openresty:793570e420f90bf3c4bca646f629cc5cbc30baff
 RUN apk update &&\
     apk add --no-cache supervisor logrotate ca-certificates &&\
     mkdir vector &&\
-    curl -sSfL https://packages.timber.io/vector/0.51.1/vector-0.51.1-x86_64-unknown-linux-musl.tar.gz | \
-    tar xzf - -C vector --strip-components=2 &&\
+    curl -fsSL https://github.com/vectordotdev/vector/releases/download/v0.62.0/vector-0.62.0-x86_64-unknown-linux-musl.tar.gz -o /tmp/vector.tar.gz &&\
+    echo "41fd728f007bbac1f5d12e9fcea569879d1fb8819f3b55f62c54173b3bc0a6f9  /tmp/vector.tar.gz" | sha256sum -c - &&\
+    tar xzf /tmp/vector.tar.gz -C vector --strip-components=2 &&\
     mv vector/bin/vector /usr/local/bin/vector &&\
-    rm -rf vector &&\
+    rm -rf vector /tmp/vector.tar.gz &&\
     mkdir -p /var/vector/data
-RUN opm get ledgetech/lua-resty-http
+RUN curl -fsSL https://codeload.github.com/ledgetech/lua-resty-http/tar.gz/refs/tags/v0.18.0 -o /tmp/lua-resty-http.tar.gz && \
+    echo "d84e87bfea7bc1b91c52a27c9464d1412823ce748fd13d3885308f21166f946b  /tmp/lua-resty-http.tar.gz" | sha256sum -c - && \
+    mkdir -p /usr/local/openresty/site/lualib && \
+    tar xzf /tmp/lua-resty-http.tar.gz --strip-components=2 -C /usr/local/openresty/site/lualib lua-resty-http-0.18.0/lib/resty && \
+    rm /tmp/lua-resty-http.tar.gz
 RUN if [ ! -f /etc/nginx/metrics_shared_dict.conf ]; then \
         awk '/^lua_shared_dict prometheus_metrics/ { print }' /etc/nginx/metrics.conf > /etc/nginx/metrics_shared_dict.conf; \
     fi && \

@@ -2,13 +2,13 @@ name: CI Locust
 on:
   push:
 env:
-  UV_VERSION: "0.8.8"
-  PYTHON_VERSION: "3.12"
+  UV_VERSION: "0.13.9"
+  PYTHON_VERSION: "3.15.2"
 jobs:
   ci-locust:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - uses: CloudWebManage/cwm-iac/actions/docker-build-push@main
         with:
           image_suffix: cwm-cdn-api-locust

@@ -17,7 +17,7 @@ You can see the full list of available configuration options in the following fi
 
 Prerequisites:
 
-* Python 3.12
+* Python 3.15.2
 * [uv](https://pypi.org/project/uv/)
 * Docker
 * kubectl connected to a Kubernetes cluster with cwm-cdn-operator and related CRDs installed

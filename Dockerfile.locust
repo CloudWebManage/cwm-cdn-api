@@ -1,19 +1,23 @@
-ARG PYTHON_VERSION=3.12
+ARG PYTHON_VERSION=3.15.2
 
 FROM python:${PYTHON_VERSION} AS build
-ARG UV_VERSION=0.8.8
+ARG UV_VERSION=0.13.9
 RUN curl -LsSf https://astral.sh/uv/${UV_VERSION}/install.sh | sh
 COPY pyproject.toml uv.lock /srv/cwm-cdn-api/
 WORKDIR /srv/cwm-cdn-api
-RUN ~/.local/bin/uv export --no-emit-project --extra load-test > requirements.txt
+RUN ~/.local/bin/uv export --locked --no-emit-project --extra load-test > requirements.txt
 
-FROM ghcr.io/cloudwebmanage/cwm-cdn-api:latest
-USER root
+FROM python:${PYTHON_VERSION}
+ARG KUBECTL_VERSION=v1.37.2
+RUN curl -fLsS https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl -o /usr/local/bin/kubectl && \
+    chmod +x /usr/local/bin/kubectl
+WORKDIR /srv/cwm-cdn-api
+RUN adduser --system cwm-cdn-api --home /srv/cwm-cdn-api
 COPY --from=build /srv/cwm-cdn-api/requirements.txt /srv/cwm-cdn-api/requirements.txt
 RUN pip install --upgrade pip && pip install --no-cache-dir -r /srv/cwm-cdn-api/requirements.txt
 COPY pyproject.toml gunicorn.conf.py docker_entrypoint.sh ./
 COPY tests ./tests
-COPY cwm_cdn_api ./cwm_cdn_api
+COPY --chmod=u=rwX,go=rX cwm_cdn_api ./cwm_cdn_api
 RUN pip install --no-cache-dir --no-deps -e .
 USER cwm-cdn-api
 ENTRYPOINT ["locust", "-f", "cwm_cdn_api/load_tests/locustfile.py"]

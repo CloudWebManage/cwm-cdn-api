@@ -1,2 +1,2 @@
-FROM ghcr.io/cloudwebmanage/cwm-iac-openresty:e20b995cdaf10a22146d2032fc90eec6d3eb1eb6
+FROM ghcr.io/cloudwebmanage/cwm-iac-openresty:793570e420f90bf3c4bca646f629cc5cbc30baff
 COPY entrypoint.py /docker-entrypoint.d/999-cache-nginx.py
