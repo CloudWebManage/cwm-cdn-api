@@ -1,4 +1,4 @@
-FROM ghcr.io/cloudwebmanage/cwm-iac-openresty:793570e420f90bf3c4bca646f629cc5cbc30baff
+FROM ghcr.io/cloudwebmanage/cwm-iac-openresty:dce0f2eba53aedfe44104f7a2facc0bf21181a47
 RUN apk update &&\
     apk add --no-cache supervisor logrotate ca-certificates &&\
     mkdir vector &&\
