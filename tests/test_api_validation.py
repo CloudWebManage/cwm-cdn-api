@@ -44,6 +44,7 @@ def test_validate_tenant_policy_rejects_unsafe_or_gated_fields(spec, msg):
 
 def test_validate_security_captcha_redirect_policy(monkeypatch):
     monkeypatch.setenv("CWM_CDN_TRUSTED_CLIENT_IP_ENABLED", "true")
+    monkeypatch.setenv("CWM_CDN_TRUSTED_PROXY_CIDRS", "192.0.2.10/32")
     validate_tenant_spec({
         "security": {
             "ipAccess": {"allowCidrs": ["10.0.0.0/8"], "blockCidrs": ["192.0.2.0/24"]},
@@ -72,7 +73,21 @@ def test_validate_security_captcha_redirect_policy(monkeypatch):
 
 def test_validate_rate_limit_captcha_requires_captcha_enabled(monkeypatch):
     monkeypatch.setenv("CWM_CDN_TRUSTED_CLIENT_IP_ENABLED", "true")
+    monkeypatch.setenv("CWM_CDN_TRUSTED_PROXY_CIDRS", "192.0.2.10/32")
     with pytest.raises(ValueError, match="captcha.enabled"):
         validate_tenant_spec({
             "security": {"rateLimit": {"enabled": True, "requests": 1, "period": "1m", "key": "clientIp", "action": "captcha"}},
         })
+
+
+@pytest.mark.parametrize("cidrs", ["", "invalid", "192.0.2.1"])
+def test_ip_policy_requires_configured_proxy_cidrs(monkeypatch, cidrs):
+    monkeypatch.setenv("CWM_CDN_TRUSTED_CLIENT_IP_ENABLED", "true")
+    monkeypatch.setenv("CWM_CDN_TRUSTED_PROXY_CIDRS", cidrs)
+    with pytest.raises(ValueError, match="valid proxy CIDRs"):
+        validate_tenant_spec({"security": {"ipAccess": {"allowCidrs": ["192.0.2.0/24"]}}})
+
+
+def test_tenant_cannot_override_trusted_ip_config():
+    with pytest.raises(ValueError, match="platform-managed"):
+        validate_tenant_spec({"config": {"trusted_client_ip_enabled": "true"}})

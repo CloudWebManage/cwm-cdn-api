@@ -18,7 +18,8 @@ lua_ssl_verify_depth 5;'''
 
 DOMAIN_CONF_TEMPLATE = '''
 server {
-    listen 443 ssl;
+    listen 443 ssl__PROXY_PROTOCOL__;
+    __FRONT_REAL_IP_CONFIG__
     server_name  __SERVER_NAME__;
     ssl_certificate __CERT_PATH__;
     ssl_certificate_key __KEY_PATH__;
@@ -27,7 +28,7 @@ server {
     __EXTRA_LOCATION_NGINX_CONFIG__
     location / {
         __ACCESS_LOG_CONFIG__
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        __FRONT_FORWARDING_HEADERS__
         proxy_set_header X-Request-ID $request_id;
         __POLICY_LOCATION_NGINX_CONFIG__
         __CACHE_ROUTING_NGINX_CONFIG__
@@ -81,6 +82,7 @@ CAPTCHA_RUNTIME_LOCATION_TEMPLATE = '''
 DOMAIN_HTTP_CONF_TEMPLATE = '''
 server {
     listen 80;
+    __FRONT_REAL_IP_CONFIG__
     server_name  __SERVER_NAME__;
     __SERVER_NGINX_CONFIG__
     __EXTRA_LOCATION_NGINX_CONFIG__
@@ -98,7 +100,7 @@ server {
 
 DOMAIN_HTTP_PROXY_LOCATION_CONFIG_TEMPLATE = '''
         __ACCESS_LOG_CONFIG__
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        __FRONT_FORWARDING_HEADERS__
         proxy_set_header X-Forwarded-Proto http;
         __POLICY_LOCATION_NGINX_CONFIG__
         __CACHE_ROUTING_NGINX_CONFIG__
@@ -366,6 +368,7 @@ log_format json_escaped escape=json
     '"bytes_sent":$body_bytes_sent,'
     '"request_duration_seconds":$request_time,'
     '"client_ip":"$remote_addr",'
+    '"proxy_source_ip":"$realip_remote_addr",'
     '"user_agent":"$http_user_agent",'
     '"cache_status":"$upstream_http_x_cwm_cache_status",'
     '"selected_origin":"unknown",'
@@ -529,6 +532,30 @@ def trusted_client_ip_enabled(env=None):
     return source_env.get("CWM_CDN_TRUSTED_CLIENT_IP_ENABLED", source_env.get("TRUSTED_CLIENT_IP_ENABLED", "")).lower() in ("1", "true", "yes")
 
 
+def trusted_proxy_cidrs(env):
+    if not trusted_client_ip_enabled(env):
+        return []
+    raw = env.get("CWM_CDN_TRUSTED_PROXY_CIDRS", "")
+    assert raw.strip(), "Trusted client IP requires explicit proxy CIDRs"
+    cidrs = [cidr.strip() for cidr in raw.split(",")]
+    for cidr in cidrs:
+        validate_cidr(cidr)
+    return cidrs
+
+
+def front_real_ip_config(cidrs, header):
+    if not cidrs:
+        return ""
+    directives = [f"set_real_ip_from {cidr};" for cidr in cidrs]
+    directives.append(f"real_ip_header {header};")
+    # The edge supplies one nginx-formatted address. Require a trusted TCP peer
+    # and verify that realip accepted that address, including for local callers.
+    asserted_ip = "$proxy_protocol_addr" if header == "proxy_protocol" else "$http_x_forwarded_for"
+    directives.append("if ($cwm_trusted_edge = 0) { return 403; }")
+    directives.append(f"if ($remote_addr != {asserted_ip}) {{ return 403; }}")
+    return "\n    ".join(directives)
+
+
 def validate_no_raw_policy_keys(value, context="policy"):
     if isinstance(value, dict):
         for key, child in value.items():
@@ -662,7 +689,7 @@ def parse_configs(env):
     return list(domains.values()), list(origins.values())
 
 
-def get_domain_server_config(i, domain, certs_path, tenant_name, access_log_config, cache_config=None, policy_configs=None):
+def get_domain_server_config(i, domain, certs_path, tenant_name, access_log_config, cache_config=None, policy_configs=None, proxy_cidrs=()):
     domain = deepcopy(domain)
     assert "NAME" in domain, "NAME must be set in all domain configurations"
     name = domain.pop("NAME")
@@ -692,9 +719,19 @@ def get_domain_server_config(i, domain, certs_path, tenant_name, access_log_conf
     if policy_server_config:
         server_nginx_config = policy_server_config
     assert len(domain) == 0, f"Unknown domain configuration keys: {', '.join(domain.keys())}"
+    forwarding_headers = "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;"
+    if proxy_cidrs:
+        forwarding_headers = "\n        ".join([
+            "proxy_set_header X-Forwarded-For $remote_addr;",
+            "proxy_set_header X-Real-IP $remote_addr;",
+            'proxy_set_header Forwarded "";',
+        ])
     server_config = DOMAIN_CONF_TEMPLATE
     server_config = replace_keys(server_config, {
         "__SERVER_NAME__": name,
+        "__PROXY_PROTOCOL__": " proxy_protocol" if proxy_cidrs else "",
+        "__FRONT_REAL_IP_CONFIG__": front_real_ip_config(proxy_cidrs, "proxy_protocol"),
+        "__FRONT_FORWARDING_HEADERS__": forwarding_headers,
         "__CERT_PATH__": cert_path,
         "__KEY_PATH__": key_path,
         "__TLS_PROTOCOLS__": protocols,
@@ -711,6 +748,7 @@ def get_domain_server_config(i, domain, certs_path, tenant_name, access_log_conf
         http_location_config = "return 308 https://$host$request_uri;"
     else:
         http_location_config = replace_keys(DOMAIN_HTTP_PROXY_LOCATION_CONFIG_TEMPLATE, {
+            "__FRONT_FORWARDING_HEADERS__": forwarding_headers,
             "__TENANT_NAME__": tenant_name,
             "__CDN_CACHE_ROUTER__": CDN_CACHE_ROUTER,
             "__ACCESS_LOG_CONFIG__": access_log_config if access_log_config else '',
@@ -718,6 +756,7 @@ def get_domain_server_config(i, domain, certs_path, tenant_name, access_log_conf
             "__CACHE_ROUTING_NGINX_CONFIG__": get_cache_routing_config(cache_config or get_cache_config({}), tenant_name),
         }).strip()
     http_server_config = replace_keys(DOMAIN_HTTP_CONF_TEMPLATE, {
+        "__FRONT_REAL_IP_CONFIG__": front_real_ip_config(proxy_cidrs, "X-Forwarded-For"),
         "__SERVER_NAME__": name,
         "__SERVER_NGINX_CONFIG__": server_nginx_config,
         "__EXTRA_LOCATION_NGINX_CONFIG__": policy_extra_locations,
@@ -727,11 +766,14 @@ def get_domain_server_config(i, domain, certs_path, tenant_name, access_log_conf
     return "\n".join([server_config, http_server_config])
 
 
-def get_domains_server_configs(domains, certs_path, tenant_name, access_log_config, cache_config=None, policy_configs=None, pop_id="unknown"):
+def get_domains_server_configs(domains, certs_path, tenant_name, access_log_config, cache_config=None, policy_configs=None, pop_id="unknown", proxy_cidrs=()):
     server_configs = [replace_keys(JSON_ESCAPED_LOG_FORMAT, {"__TENANT_NAME__": tenant_name, "__POP_ID__": pop_id})]
+    if proxy_cidrs:
+        trusted_peers = "\n    ".join(f"{cidr} 1;" for cidr in proxy_cidrs)
+        server_configs.append(f"geo $realip_remote_addr $cwm_trusted_edge {{\n    default 0;\n    {trusted_peers}\n}}")
     os.makedirs(certs_path, exist_ok=True)
     for i, domain in enumerate(domains):
-        server_configs.append(get_domain_server_config(i, domain, certs_path, tenant_name, access_log_config, cache_config, policy_configs))
+        server_configs.append(get_domain_server_config(i, domain, certs_path, tenant_name, access_log_config, cache_config, policy_configs, proxy_cidrs))
     return server_configs
 
 
@@ -905,7 +947,7 @@ def get_default_conf(certs_path, env):
     return "\n".join([
         LUA_SSL_CONFIG,
         HTTP_HASH_CONFIG,
-        *get_domains_server_configs(domains, certs_path, tenant_name, domain_access_log_config, cache_config, policy_configs, pop_id),
+        *get_domains_server_configs(domains, certs_path, tenant_name, domain_access_log_config, cache_config, policy_configs, pop_id, trusted_proxy_cidrs(env)),
         get_origin_server_config(origins, tenant_name, env.get(
             "NGINX_RESOLVER_CONFIG",
             "resolver 8.8.8.8 ipv6=off;"

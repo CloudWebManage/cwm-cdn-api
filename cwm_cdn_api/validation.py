@@ -127,7 +127,17 @@ def _validate_glob_path(value, context):
 
 
 def trusted_client_ip_enabled():
-    return os.getenv("CWM_CDN_TRUSTED_CLIENT_IP_ENABLED", os.getenv("TRUSTED_CLIENT_IP_ENABLED", "")).lower() in ("1", "true", "yes")
+    enabled = os.getenv("CWM_CDN_TRUSTED_CLIENT_IP_ENABLED", os.getenv("TRUSTED_CLIENT_IP_ENABLED", ""))
+    if enabled.lower() not in ("1", "true", "yes"):
+        return False
+    for value in os.getenv("CWM_CDN_TRUSTED_PROXY_CIDRS", "").split(","):
+        try:
+            ipaddress.ip_network(value.strip(), strict=True)
+            if "/" not in value:
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError("Trusted client IP requires explicit, valid proxy CIDRs") from exc
+    return True
 
 
 def _require_unique_names(items, context):
@@ -273,6 +283,13 @@ def _validate_http_statuses(values, context):
 def validate_tenant_spec(spec):
     if not isinstance(spec, dict):
         raise ValueError("tenant spec must be an object")
+    platform_ip_settings = {"CWM_CDN_TRUSTED_CLIENT_IP_ENABLED", "TRUSTED_CLIENT_IP_ENABLED", "CWM_CDN_TRUSTED_PROXY_CIDRS"}
+    config = spec.get("config") or {}
+    if not isinstance(config, dict):
+        raise ValueError("config must be an object")
+    for key in config:
+        if key.upper() in platform_ip_settings:
+            raise ValueError(f"config.{key} is platform-managed")
     validate_cache_config(spec.get("cache"))
     policy = {k: spec.get(k) for k in ("security", "captcha", "redirects") if k in spec}
     if policy:

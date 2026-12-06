@@ -103,6 +103,9 @@ def expected_domain_server_config(tenant_nginx_entrypoint, i, certs_path, name, 
     cert_path = os.path.join(certs_path, f"tls{i}.crt")
     key_path = os.path.join(certs_path, f"tls{i}.key")
     https_config = tenant_nginx_entrypoint.replace_keys(tenant_nginx_entrypoint.DOMAIN_CONF_TEMPLATE, {
+        "__PROXY_PROTOCOL__": "",
+        "__FRONT_REAL_IP_CONFIG__": "",
+        "__FRONT_FORWARDING_HEADERS__": "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
         "__SERVER_NAME__": name,
         "__CERT_PATH__": cert_path,
         "__KEY_PATH__": key_path,
@@ -120,6 +123,7 @@ def expected_domain_server_config(tenant_nginx_entrypoint, i, certs_path, name, 
         http_location_config = "return 308 https://$host$request_uri;"
     else:
         http_location_config = tenant_nginx_entrypoint.replace_keys(tenant_nginx_entrypoint.DOMAIN_HTTP_PROXY_LOCATION_CONFIG_TEMPLATE, {
+            "__FRONT_FORWARDING_HEADERS__": "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
             "__TENANT_NAME__": tenant_name,
             "__CDN_CACHE_ROUTER__": tenant_nginx_entrypoint.CDN_CACHE_ROUTER,
             "__ACCESS_LOG_CONFIG__": access_log_config,
@@ -127,6 +131,7 @@ def expected_domain_server_config(tenant_nginx_entrypoint, i, certs_path, name, 
             "__CACHE_ROUTING_NGINX_CONFIG__": tenant_nginx_entrypoint.get_cache_routing_config(tenant_nginx_entrypoint.get_cache_config({}), tenant_name),
         }).strip()
     http_config = tenant_nginx_entrypoint.replace_keys(tenant_nginx_entrypoint.DOMAIN_HTTP_CONF_TEMPLATE, {
+        "__FRONT_REAL_IP_CONFIG__": "",
         "__SERVER_NAME__": name,
         "__SERVER_NGINX_CONFIG__": "",
         "__EXTRA_LOCATION_NGINX_CONFIG__": "",
@@ -469,10 +474,20 @@ def test_policy_renderer_safe_generated_config_and_policy_runtime(tenant_nginx_e
         **TEST_ORIGIN0,
         "TENANT_POLICY_JSON": json.dumps(policy),
         "CWM_CDN_TRUSTED_CLIENT_IP_ENABLED": "true",
+        "CWM_CDN_TRUSTED_PROXY_CIDRS": "192.0.2.1/32",
         "CAPTCHA_SECRET_PATH": "/etc/cwm-cdn/captcha-secret/secret",
         "CAPTCHA_SIGNING_KEY_PATH": "/etc/cwm-cdn/signing-key/signing-key",
     })
     assert "client_max_body_size 1m;" in default_conf
+    assert '"proxy_source_ip":"$realip_remote_addr"' in default_conf
+    assert "listen 443 ssl proxy_protocol;" in default_conf
+    assert default_conf.count("set_real_ip_from 192.0.2.1/32;") == 2
+    assert "geo $realip_remote_addr $cwm_trusted_edge" in default_conf
+    assert default_conf.count("if ($cwm_trusted_edge = 0) { return 403; }") == 2
+    assert "if ($remote_addr != $proxy_protocol_addr) { return 403; }" in default_conf
+    assert "if ($remote_addr != $http_x_forwarded_for) { return 403; }" in default_conf
+    assert "real_ip_header proxy_protocol;" in default_conf
+    assert "real_ip_header X-Forwarded-For;" in default_conf
     assert "deny 192.0.2.0/24;" in default_conf
     assert "allow 10.0.0.0/8;" in default_conf
     assert "deny all;" in default_conf
@@ -541,6 +556,14 @@ def test_policy_renderer_treats_null_optional_lists_as_empty(tenant_nginx_entryp
 def test_policy_renderer_rejects_non_list_optional_lists(tenant_nginx_entrypoint):
     with pytest.raises(AssertionError, match="Invalid redirects: expected list"):
         tenant_nginx_entrypoint.get_policy_configs({"redirects": {}})
+
+
+@pytest.mark.parametrize("cidrs", ["", "192.0.2.1/32,invalid"])
+def test_trusted_listener_requires_valid_cidrs(tenant_nginx_entrypoint, tmp_path, cidrs):
+    env = {**TEST_TENANT, **TEST_DOMAIN0, **TEST_ORIGIN0,
+           "CWM_CDN_TRUSTED_CLIENT_IP_ENABLED": "true", "CWM_CDN_TRUSTED_PROXY_CIDRS": cidrs}
+    with pytest.raises(AssertionError, match="CIDR"):
+        tenant_nginx_entrypoint.get_default_conf(tmp_path, env)
 
 
 def test_policy_renderer_rejects_raw_config(tenant_nginx_entrypoint):
