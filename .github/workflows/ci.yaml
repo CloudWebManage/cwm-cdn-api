@@ -65,11 +65,13 @@ jobs:
             }
       - name: run deployed e2e tests
         env:
+          # primary - EU
           PRIMARY_API_URL: ${{ secrets.PRIMARY_API_URL }}
           PRIMARY_API_USERNAME: ${{ secrets.PRIMARY_API_USERNAME }}
           PRIMARY_API_PASSWORD: ${{ secrets.PRIMARY_API_PASSWORD }}
           PRIMARY_EDGE_DOMAIN: ${{ secrets.PRIMARY_EDGE_DOMAIN }}
           PRIMARY_KUBECONFIG: ${{ secrets.PRIMARY_KUBECONFIG }}
+          # secondary - US-NY2
           SECONDARY_API_URL: ${{ secrets.SECONDARY_API_URL }}
           SECONDARY_API_USERNAME: ${{ secrets.SECONDARY_API_USERNAME }}
           SECONDARY_API_PASSWORD: ${{ secrets.SECONDARY_API_PASSWORD }}
@@ -78,9 +80,25 @@ jobs:
           HTTPBIN_URL: ${{ secrets.HTTPBIN_URL }}
           DEPLOYED_E2E: "yes"
         run: |
-          echo "${PRIMARY_KUBECONFIG}" > /tmp/primary_kubeconfig
+          ssh -fNT \
+            -o ExitOnForwardFailure=yes \
+            -L 127.0.0.1:6443:${{ secrets.PRIMARY_CONTROLPLANE_IP }}:6443 \
+            -p ${{ secrets.PRIMARY_BASTION_SSH_PORT }} \
+            -i <(echo "${{ secrets.BASTION_SSH_PRIVATE_KEY_B64 }}" | base64 -d) \
+            ${{ secrets.PRIMARY_BASTION_SSH_USER_HOST }}
+          ssh -fNT \
+            -o ExitOnForwardFailure=yes \
+            -L 127.0.0.1:6444:${{ secrets.SECONDARY_CONTROLPLANE_IP }}:6443 \
+            -p ${{ secrets.SECONDARY_BASTION_SSH_PORT }} \
+            -i <(echo "${{ secrets.BASTION_SSH_PRIVATE_KEY_B64 }}" | base64 -d) \
+            ${{ secrets.SECONDARY_BASTION_SSH_USER_HOST }}
+          echo "${PRIMARY_KUBECONFIG}" \
+            | sed -E 's|server: http.*$|server: https://localhost:6443|' \
+            > /tmp/primary_kubeconfig
           export PRIMARY_KUBECONFIG=/tmp/primary_kubeconfig
-          echo "${SECONDARY_KUBECONFIG}" > /tmp/secondary_kubeconfig
+          echo "${SECONDARY_KUBECONFIG}" \
+            | sed -E 's|server: http.*$|server: https://localhost:6444|' \
+            > /tmp/secondary_kubeconfig
           export SECONDARY_KUBECONFIG=/tmp/secondary_kubeconfig
           uv sync
           uv run pytest -svvx tests/test_deployed_e2e.py
