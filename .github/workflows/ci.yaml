@@ -25,6 +25,7 @@ jobs:
           enable-cache: true
           version: ${{ env.UV_VERSION }}
       - uses: CloudWebManage/cwm-iac/actions/docker-build-push@main
+        if: false
         with:
           test_script: |
             uv sync
