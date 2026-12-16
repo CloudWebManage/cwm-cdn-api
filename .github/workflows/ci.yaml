@@ -80,17 +80,19 @@ jobs:
           HTTPBIN_URL: ${{ secrets.HTTPBIN_URL }}
           DEPLOYED_E2E: "yes"
         run: |
+          echo "${{ secrets.BASTION_SSH_PRIVATE_KEY_B64 }}" | base64 -d > /tmp/bastion_ssh_key
+          chmod 600 /tmp/bastion_ssh_key
           ssh -fNT \
             -o ExitOnForwardFailure=yes \
             -L 127.0.0.1:6443:${{ secrets.PRIMARY_CONTROLPLANE_IP }}:6443 \
             -p ${{ secrets.PRIMARY_BASTION_SSH_PORT }} \
-            -i <(echo "${{ secrets.BASTION_SSH_PRIVATE_KEY_B64 }}" | base64 -d) \
+            -i /tmp/bastion_ssh_key \
             ${{ secrets.PRIMARY_BASTION_SSH_USER_HOST }}
           ssh -fNT \
             -o ExitOnForwardFailure=yes \
             -L 127.0.0.1:6444:${{ secrets.SECONDARY_CONTROLPLANE_IP }}:6443 \
             -p ${{ secrets.SECONDARY_BASTION_SSH_PORT }} \
-            -i <(echo "${{ secrets.BASTION_SSH_PRIVATE_KEY_B64 }}" | base64 -d) \
+            -i /tmp/bastion_ssh_key \
             ${{ secrets.SECONDARY_BASTION_SSH_USER_HOST }}
           echo "${PRIMARY_KUBECONFIG}" \
             | sed -E 's|server: http.*$|server: https://localhost:6443|' \
