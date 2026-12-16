@@ -133,6 +133,27 @@ function M.decode_policy(encoded)
     return decoded
 end
 
+function M.bypass_cookie(cache, cookie)
+    if cookie == nil then
+        return false
+    end
+    if cache.bypassOnCookie then
+        return true
+    end
+    -- Nginx joins multiple Cookie fields with "; ". Only compare the name.
+    for pair in cookie:gmatch("[^;]+") do
+        local name = pair:match("^%s*([^=%s]+)%s*=")
+        if name then
+            for _, prefix in ipairs(cache.bypassCookieNamePrefixes or {}) do
+                if name:sub(1, #prefix) == prefix then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
 function M.glob_to_lua_pattern(glob)
     local out = { "^" }
     local magic = { ["^"] = true, ["$"] = true, ["("] = true, [")"] = true, ["%"] = true, ["."] = true, ["["] = true, ["]"] = true, ["+"] = true, ["-"] = true, ["?"] = true }

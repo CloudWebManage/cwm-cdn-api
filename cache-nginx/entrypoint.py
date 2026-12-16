@@ -27,10 +27,33 @@ server {
 }
 '''
 
-DEFAULT_CONF_CACHE_TEMPLATE = '''
+DEFAULT_CONF_CACHE_TEMPLATE = r'''
 __NGINX_RESOLVER_CONFIG__
 
 __NGINX_HTTP_CONFIGS__
+
+# proxy_no_cache evaluates these maps after the origin responds.
+# 1 blocks storage. 0 leaves the normal Nginx cache rules in effect.
+map $cwmcdn_authorized $cwmcdn_auth_no_store {
+    0       0;                                  # No Authorization header
+    1       $cwmcdn_missing_shared_directive;    # Origin must opt in
+    default 1;
+}
+
+# Match whole directives between commas or the ends of the header.
+# s-maxage must contain a nonzero digit, even with leading zeros.
+map $cwmcdn_cache_control_prefix $cwmcdn_missing_shared_directive {
+    default                                  1;
+    ~*(^|,)\s*public\s*(,|$)                 0;
+    ~*(^|,)\s*s-maxage=0*[1-9][0-9]*\s*(,|$) 0;
+}
+
+# Stop at the first quote so commas in ext="a, public, b" cannot grant
+# sharing. Keep the quote so a partial directive cannot look complete.
+map $upstream_http_cache_control $cwmcdn_cache_control_prefix {
+    default       $upstream_http_cache_control;
+    '~^([^"]*")'  $1;
+}
 
 __PURGE_RUNTIME_HTTP_CONFIG__
 
@@ -42,8 +65,39 @@ server {
     __NGINX_SERVER_CONFIGS__
     __PURGE_RUNTIME_SERVER_CONFIG__
     location / {
-        set $cwmcdn_purge_token "";
+        # Always skip lookup, including for a literal "0" or empty field.
+        set_by_lua_block $cwmcdn_authorized {
+            return ngx.var.http_authorization ~= nil and "1" or "0"
+        }
+        proxy_cache_bypass $cwmcdn_authorized;
+        proxy_no_cache $cwmcdn_auth_no_store;
+        # Retire pre-fix entries, including those persisted on hostPath.
+        set $cwmcdn_purge_token "|v2|$http_x_cwmcdn_cache_cookie_policy|";
+        proxy_set_header X-CWMCDN-Cache-Cookie-Policy "";
         __PURGE_RUNTIME_LOCATION_CONFIG__
+        header_filter_by_lua_block {
+          local header_name = ngx.var.http_x_cwmcdn_cache_status_header or ""
+          if header_name ~= "" and header_name:match("^[!#$%%&'*+.^_`|~0-9A-Za-z-]+$") then
+            local lower = header_name:lower()
+            local blocked = {
+              ["authorization"] = true,
+              ["cookie"] = true,
+              ["set-cookie"] = true,
+              ["host"] = true,
+              ["connection"] = true,
+              ["upgrade"] = true,
+              ["keep-alive"] = true,
+              ["transfer-encoding"] = true,
+              ["te"] = true,
+              ["trailer"] = true,
+              ["proxy-authenticate"] = true,
+              ["proxy-authorization"] = true,
+            }
+            if not blocked[lower] then
+              ngx.header[header_name] = ngx.var.upstream_cache_status or "BYPASS"
+            end
+          end
+        }
         proxy_pass http://__TENANT_PROXY_PASS_DOMAIN__$request_uri;
         __NGINX_LOCATION_CONFIGS__
     }
@@ -55,6 +109,9 @@ PURGE_RUNTIME_HTTP_CONFIG_TEMPLATE = r'''
 lua_shared_dict cwmcdn_purge 20m;
 init_worker_by_lua_block {
   __NGINX_INIT_WORKER_BY_LUA_BLOCK__
+}
+# Replay once before workers can serve traffic or accept a new purge.
+init_by_lua_block {
   local path = __PURGE_INDEX_PATH_JSON__
   local dict = ngx.shared.cwmcdn_purge
   local file = io.open(path, "r")
@@ -62,7 +119,7 @@ init_worker_by_lua_block {
     for line in file:lines() do
       local tenant, selector_type, selector, token = line:match("^([^\t]+)\t([^\t]+)\t([^\t]*)\t([^\t]+)$")
       if tenant and selector_type and token then
-        dict:set(tenant .. "|" .. selector_type .. "|" .. selector, token)
+        assert(dict:safe_set(tenant .. "|" .. selector_type .. "|" .. selector, token))
       end
     end
     file:close()
@@ -130,7 +187,9 @@ server {
               end
             end
           end
-          local now_token = tostring(ngx.now())
+          -- An independent generation per full purge, even for two requests
+          -- within a single clock tick or after a clock correction.
+          local now_token = payload.scope == "everything" and ngx.var.request_id or tostring(ngx.now())
           local dict = ngx.shared.cwmcdn_purge
           local index_path = __PURGE_INDEX_PATH_JSON__
           local file, file_err = io.open(index_path, "a")
@@ -142,7 +201,13 @@ server {
           local applied = 0
           local function apply(selector_type, selector)
             local key = tenant .. "|" .. selector_type .. "|" .. selector
-            dict:set(key, now_token)
+            local stored, store_err = dict:safe_set(key, now_token)
+            if not stored then
+              file:close()
+              ngx.status = 503
+              ngx.say(cjson.encode({success=false, message="purge generation unavailable: " .. tostring(store_err)}))
+              return false
+            end
             local ok, write_err = file:write(tenant .. "\t" .. selector_type .. "\t" .. selector .. "\t" .. now_token .. "\n")
             if not ok then
               file:close()
@@ -201,7 +266,9 @@ PURGE_RUNTIME_LOCATION_CONFIG = r'''
               token_number = candidate_number
             end
           end
-          select_newer_token(dict:get(tenant .. "|everything|"))
+          -- A full purge must change every key regardless of the age of
+          -- overlapping path/prefix generations, including legacy journal entries.
+          local everything = dict:get(tenant .. "|everything|") or ""
           select_newer_token(dict:get(tenant .. "|path|" .. full))
           -- Prefix selectors are path-only and are required by API validation to end in /.
           local keys = dict:get_keys(0)
@@ -211,30 +278,7 @@ PURGE_RUNTIME_LOCATION_CONFIG = r'''
               select_newer_token(dict:get(key))
             end
           end
-          ngx.var.cwmcdn_purge_token = token
-        }
-        header_filter_by_lua_block {
-          local header_name = ngx.var.http_x_cwmcdn_cache_status_header or ""
-          if header_name ~= "" and header_name:match("^[!#$%%&'*+.^_`|~0-9A-Za-z-]+$") then
-            local lower = header_name:lower()
-            local blocked = {
-              ["authorization"] = true,
-              ["cookie"] = true,
-              ["set-cookie"] = true,
-              ["host"] = true,
-              ["connection"] = true,
-              ["upgrade"] = true,
-              ["keep-alive"] = true,
-              ["transfer-encoding"] = true,
-              ["te"] = true,
-              ["trailer"] = true,
-              ["proxy-authenticate"] = true,
-              ["proxy-authorization"] = true,
-            }
-            if not blocked[lower] then
-              ngx.header[header_name] = ngx.var.upstream_cache_status or "BYPASS"
-            end
-          end
+          ngx.var.cwmcdn_purge_token = ngx.var.cwmcdn_purge_token .. everything .. "|" .. token
         }
 '''
 

@@ -386,7 +386,7 @@ def test_cache_env_support_and_disabled_bypass(tenant_nginx_entrypoint, tmpdir):
     })
     assert "proxy_pass http://127.0.0.1:80;" in default_conf
     assert "proxy_pass http://router.cdn-cache;" not in default_conf
-    assert "add_header X-CWM-Cache-Status BYPASS always;" in default_conf
+    assert 'more_set_headers "X-CWM-Cache-Status: BYPASS";' in default_conf
     assert "proxy_set_header X-CWMCDN-Cache-Enabled false;" in default_conf
 
 
@@ -404,7 +404,23 @@ def test_cache_env_headers_overwrite_client_control(tenant_nginx_entrypoint, tmp
     assert "proxy_set_header X-CWMCDN-Cache-Edge-TTL-Seconds 30;" in default_conf
     assert "proxy_set_header X-CWMCDN-Cache-Respect-Origin-Cache-Control false;" in default_conf
     assert "proxy_set_header X-CWMCDN-Cache-Status-Header X-CWM-Cache-Status;" in default_conf
-    assert "add_header X-CWM-Cache-Status $upstream_http_x_cwm_cache_status always;" in default_conf
+    assert "add_header X-CWM-Cache-Status" not in default_conf
+    assert 'more_set_headers "X-CWM-Cache-Status: BYPASS";' in default_conf
+    assert "bypass_cookie" not in default_conf
+    assert 'proxy_set_header X-CWMCDN-Cache-Cookie-Policy "";' in default_conf
+
+
+@pytest.mark.parametrize("cache", [{"bypassOnCookie": True}, {"bypassCookieNamePrefixes": ["wordpress_logged_in_"]}])
+def test_cookie_policy_bypasses_router_on_http_and_https(tenant_nginx_entrypoint, tmpdir, cache):
+    conf = tenant_nginx_entrypoint.get_default_conf(tmpdir, {
+        **TEST_TENANT, **TEST_DOMAIN0, **TEST_ORIGIN0,
+        "TENANT_POLICY_JSON": json.dumps({"cache": cache}),
+        "CACHE_STATUS_HEADER": "X-Cache-Status",
+    })
+    assert conf.count("policy.bypass_cookie(cache, ngx.var.http_cookie)") == 2
+    assert conf.count("if ($cwmcdn_bypass_cache)") == 2
+    assert conf.count('more_set_headers "X-Cache-Status: BYPASS";') == 2
+    assert "add_header X-Cache-Status" not in conf
 
 
 def test_cache_status_header_can_be_disabled(tenant_nginx_entrypoint, tmpdir):

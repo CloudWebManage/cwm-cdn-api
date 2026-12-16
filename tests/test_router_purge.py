@@ -41,3 +41,48 @@ async def test_secondary_purge_requires_non_empty_primary_key(monkeypatch):
     response = await router._purge_response("tenant", {}, "", everything=True)
     assert response.status_code == 403
     assert orjson.loads(response.body)["success"] is False
+
+
+@pytest.mark.parametrize("mismatch", [None, "operationId", "scope", "tenant", "shards"])
+async def test_full_purge_requires_matching_acknowledgements_in_all_regions(monkeypatch, mismatch):
+    import requests
+
+    async def tenant(name):
+        return True, {"spec": {}}
+
+    calls = {}
+
+    def post(url, *, json, **kwargs):
+        calls[url] = json
+        if url.endswith("/internal/purge"):
+            data = {"success": True, "selectorsApplied": 1}
+        else:
+            data = {**json, "tenant": "site", "success": True, "status": "success",
+                    "pops": [{"shards": [{"success": True, "selectorsApplied": 1}]}]}
+            if url.startswith("http://uk") and mismatch:
+                if mismatch == "shards":
+                    data["pops"][0]["shards"][0]["selectorsApplied"] = 0
+                else:
+                    data[mismatch] = "wrong"
+        response = requests.Response()
+        response.status_code = 200
+        response.headers["content-type"] = "application/json"
+        response._content = orjson.dumps(data)
+        return response
+
+    monkeypatch.setattr(router.api, "get_tenant_object", tenant)
+    monkeypatch.setattr(router.config, "IS_PRIMARY", True)
+    monkeypatch.setattr(router.config, "ALLOWED_PRIMARY_KEY", "test")
+    monkeypatch.setattr(router.config, "CACHE_ADMIN_ENDPOINTS", "eu=http://eu")
+    monkeypatch.setattr(router.config, "CACHE_ADMIN_BEARER_TOKEN", "test")
+    monkeypatch.setattr(router.config, "SECONDARIES_JSON", '[{"name":"uk","url":"http://uk"},{"name":"us","url":"http://us"}]')
+    monkeypatch.setattr(router.purge_api.requests, "post", post)
+    response = await router.purge_everything("site", body={})
+    result = orjson.loads(response.body)
+    assert response.status_code == (207 if mismatch else 200)
+    assert result["success"] is (not mismatch)
+    assert result["results"][1]["status"] == ("failed" if mismatch else "success")
+    assert result["results"][1]["purgedSelectors"] == (0 if mismatch else 1)
+    assert calls["http://eu/internal/purge"]["scope"] == "everything"
+    for pop in ["uk", "us"]:
+        assert calls[f"http://{pop}/purge-everything"] == {"scope": "everything", "operationId": result["operationId"]}

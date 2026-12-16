@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+import hashlib
 import json
 import os
 import re
@@ -43,11 +44,12 @@ CACHE_ENABLED_LOCATION_CONFIG_TEMPLATE = '''
         proxy_set_header X-CWMCDN-Tenant-Name __TENANT_NAME__;
         proxy_set_header X-CWMCDN-Cache-Enabled true;
         proxy_set_header X-CWMCDN-Cache-Mode __CACHE_MODE__;
+        proxy_set_header X-CWMCDN-Cache-Cookie-Policy __COOKIE_POLICY_HASH__;
         proxy_set_header X-CWMCDN-Cache-Edge-TTL-Seconds __CACHE_EDGE_TTL_SECONDS__;
         proxy_set_header X-CWMCDN-Cache-Respect-Origin-Cache-Control __CACHE_RESPECT_ORIGIN_CACHE_CONTROL__;
         proxy_set_header X-CWMCDN-Cache-Status-Header __CACHE_STATUS_HEADER__;
-        __CACHE_STATUS_ADD_HEADER__
-        if ($request_method !~ ^(GET|HEAD)$ ) {
+        __CACHE_BYPASS_CHECK__
+        if (__CACHE_BYPASS_CONDITION__) {
             __CACHE_BYPASS_ADD_HEADER__
             proxy_pass http://127.0.0.1:80;
         }
@@ -417,14 +419,19 @@ def validate_header_name(value):
     assert value.lower() not in ("set-cookie", "cookie", "authorization", "host"), f"Unsafe cache status header name: {value}"
 
 
-def get_cache_config(env):
+def get_cache_config(env, policy=None):
     status_header = env.get("CACHE_STATUS_HEADER", "X-CWM-Cache-Status")
     validate_header_name(status_header)
     edge_ttl = int(env.get("CACHE_EDGE_TTL_SECONDS", "3600"))
     assert 1 <= edge_ttl <= 30 * 24 * 60 * 60, "CACHE_EDGE_TTL_SECONDS must be between 1 and 2592000"
     mode = env.get("CACHE_MODE", "cache_everything")
     assert mode == "cache_everything", "CACHE_MODE must be cache_everything"
+    cache = (policy or {}).get("cache") or {}
     return {
+        "cookie_policy": {
+            "bypassOnCookie": cache.get("bypassOnCookie", False),
+            "bypassCookieNamePrefixes": cache.get("bypassCookieNamePrefixes", []),
+        },
         "enabled": parse_bool(env.get("CACHE_ENABLED"), True),
         "mode": mode,
         "edge_ttl_seconds": edge_ttl,
@@ -433,28 +440,41 @@ def get_cache_config(env):
     }
 
 
-def nginx_add_header(header, value):
-    if not header:
-        return ""
-    validate_header_name(header)
-    return f"add_header {header} {value} always;"
-
-
 def get_cache_routing_config(cache_config, tenant_name):
-    bypass_header = nginx_add_header(cache_config["status_header"], "BYPASS")
+    # Cache responses already carry the shard's status. On a direct origin
+    # request replace any origin-supplied value instead of appending another.
+    header = cache_config["status_header"]
+    bypass_header = f'more_set_headers "{header}: BYPASS";' if header else ""
     if not cache_config["enabled"]:
         return replace_keys(CACHE_DISABLED_LOCATION_CONFIG_TEMPLATE, {
             "__TENANT_NAME__": tenant_name,
             "__CACHE_BYPASS_ADD_HEADER__": bypass_header,
         })
+    check = ""
+    condition = "$request_method !~ ^(GET|HEAD)$"
+    policy_hash = '""'
+    policy = cache_config["cookie_policy"]
+    if policy.get("bypassOnCookie") or policy.get("bypassCookieNamePrefixes"):
+        # Never reuse entries populated before this cookie policy was active.
+        policy_hash = hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
+        check = f'''set_by_lua_block $cwmcdn_bypass_cache {{
+            local method = ngx.var.request_method
+            if method ~= "GET" and method ~= "HEAD" then return "1" end
+            local policy = require "cwm_policy"
+            local cache = policy.decode_policy({policy_json_literal(policy)})
+            return policy.bypass_cookie(cache, ngx.var.http_cookie) and "1" or "0"
+        }}'''
+        condition = "$cwmcdn_bypass_cache"
     return replace_keys(CACHE_ENABLED_LOCATION_CONFIG_TEMPLATE, {
         "__CDN_CACHE_ROUTER__": CDN_CACHE_ROUTER,
         "__TENANT_NAME__": tenant_name,
         "__CACHE_MODE__": cache_config["mode"],
+        "__COOKIE_POLICY_HASH__": policy_hash,
         "__CACHE_EDGE_TTL_SECONDS__": str(cache_config["edge_ttl_seconds"]),
         "__CACHE_RESPECT_ORIGIN_CACHE_CONTROL__": "true" if cache_config["respect_origin_cache_control"] else "false",
         "__CACHE_STATUS_HEADER__": cache_config["status_header"] or '""',
-        "__CACHE_STATUS_ADD_HEADER__": nginx_add_header(cache_config["status_header"], f"$upstream_http_{cache_config['status_header'].lower().replace('-', '_')}"),
+        "__CACHE_BYPASS_CHECK__": check,
+        "__CACHE_BYPASS_CONDITION__": condition,
         "__CACHE_BYPASS_ADD_HEADER__": bypass_header,
     })
 
@@ -940,8 +960,9 @@ def get_default_conf(certs_path, env):
         domain_access_log_config = 'access_log off;'
     domains, origins = parse_configs(env)
     assert len(domains) > 0, "At least one domain configuration is required"
-    cache_config = get_cache_config(env)
-    policy_configs = get_policy_configs(load_policy(env), env)
+    policy = load_policy(env)
+    cache_config = get_cache_config(env, policy)
+    policy_configs = get_policy_configs(policy, env)
     pop_id = env.get("POP_ID", env.get("CWM_CDN_POP_ID", "unknown"))
     assert len(origins) >= 1, "At least one origin configuration is required"
     return "\n".join([

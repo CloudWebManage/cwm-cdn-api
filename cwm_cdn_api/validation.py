@@ -18,7 +18,7 @@ HOP_BY_HOP_OR_SENSITIVE_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "transfer-encoding", "upgrade", "authorization",
     "cookie", "set-cookie", "host", "x-cwmcdn-tenant-name",
-    "x-cwmcdn-cache-enabled", "x-cwmcdn-cache-edge-ttl-seconds",
+    "x-cwmcdn-cache-cookie-policy", "x-cwmcdn-cache-enabled", "x-cwmcdn-cache-edge-ttl-seconds",
     "x-cwmcdn-cache-respect-origin-cache-control", "x-cwmcdn-cache-status-header",
 }
 
@@ -81,7 +81,18 @@ def validate_cache_config(cache):
         return
     if not isinstance(cache, dict):
         raise ValueError("cache must be an object")
-    _reject_unknown(cache, {"enabled", "mode", "edgeTtl", "respectOriginCacheControl", "statusHeader"}, "cache")
+    _reject_unknown(cache, {
+        "enabled", "mode", "edgeTtl", "respectOriginCacheControl", "statusHeader",
+        "bypassOnCookie", "bypassCookieNamePrefixes",
+    }, "cache")
+    if "bypassOnCookie" in cache:
+        _validate_bool(cache["bypassOnCookie"], "cache.bypassOnCookie")
+    prefixes = cache.get("bypassCookieNamePrefixes", [])
+    if not isinstance(prefixes, list) or len(prefixes) > 32:
+        raise ValueError("cache.bypassCookieNamePrefixes must be a list of at most 32 prefixes")
+    for prefix in prefixes:
+        if not isinstance(prefix, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", prefix):
+            raise ValueError("cache.bypassCookieNamePrefixes requires 1-128 ASCII letters, digits, dots, underscores or hyphens per prefix")
     if "enabled" in cache:
         _validate_bool(cache["enabled"], "cache.enabled")
     if "mode" in cache and cache["mode"] != "cache_everything":

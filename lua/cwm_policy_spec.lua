@@ -40,6 +40,20 @@ local function userdata_value()
 end
 
 describe("cwm_policy", function()
+    it("bypasses cookies only when configured", function()
+        assert.is_false(cwm_policy.bypass_cookie({}, "sid=1"))
+        assert.is_false(cwm_policy.bypass_cookie({bypassOnCookie=true}, nil))
+        assert.is_true(cwm_policy.bypass_cookie({bypassOnCookie=true}, "sid=1"))
+    end)
+
+    it("matches literal, case-sensitive prefixes on cookie names only", function()
+        local policy = {bypassCookieNamePrefixes={"wp.", "wordpress_logged_in_"}}
+        assert.is_true(cwm_policy.bypass_cookie(policy, "theme=light;  wordpress_logged_in_hash=abc"))
+        assert.is_true(cwm_policy.bypass_cookie(policy, "wp.session =;theme=1"))
+        assert.is_false(cwm_policy.bypass_cookie(policy, "id=wordpress_logged_in_abc=1; wpx=1"))
+        assert.is_false(cwm_policy.bypass_cookie(policy, "WP.id=1; other_wp.id=1"))
+    end)
+
     it("matches safe path globs", function()
         assert.is_true(cwm_policy.glob_match("/protected/*", "/protected/a/b"))
         assert.is_true(cwm_policy.glob_match("/exact", "/exact"))

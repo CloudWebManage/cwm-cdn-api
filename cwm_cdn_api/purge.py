@@ -170,6 +170,14 @@ async def _post_json(url, payload, headers, timeout):
     return await asyncio.to_thread(request)
 
 
+def _shard_acknowledged(reply, expected):
+    return (
+        isinstance(reply, dict) and reply.get("success") is True
+        and type(reply.get("selectorsApplied")) is int
+        and reply["selectorsApplied"] == expected
+    )
+
+
 async def purge_local(operation_id, tenant_name, selectors=None, everything=False):
     endpoints = parse_cache_admin_endpoints()
     started = time.monotonic()
@@ -198,6 +206,7 @@ async def purge_local(operation_id, tenant_name, selectors=None, everything=Fals
         "selectors": [] if everything else selectors,
     }
     headers = {"Authorization": f"Bearer {config.CACHE_ADMIN_BEARER_TOKEN}"}
+    expected = 1 if everything else len(selectors or [])
     sem = asyncio.Semaphore(config.CACHE_ADMIN_CONCURRENCY)
 
     async def call(endpoint):
@@ -207,8 +216,8 @@ async def purge_local(operation_id, tenant_name, selectors=None, everything=Fals
                 response = await _post_json(f"{endpoint['url']}/internal/purge", payload, headers, config.CACHE_ADMIN_TIMEOUT_SECONDS)
                 response_headers = getattr(response, "headers", {}) or {}
                 data = response.json() if response_headers.get("content-type", "").startswith("application/json") else None
-                ok = 200 <= response.status_code < 300 and (not isinstance(data, dict) or data.get("success") is not False)
-                message = None if ok else response.text[:500]
+                ok = response.status_code == 200 and _shard_acknowledged(data, expected)
+                message = None if ok else response.text[:500] or "Missing cache shard acknowledgement"
             except Exception as exc:
                 ok = False
                 data = None
@@ -266,6 +275,9 @@ async def propagate_to_secondaries(operation_id, endpoint_path, tenant_name, bod
     if not config.ALLOWED_PRIMARY_KEY:
         return [{"popId": item.get("name") or item["url"], "status": "not_configured", "success": False, "message": "ALLOWED_PRIMARY_KEY is not configured on primary"} for item in secondaries]
 
+    scope = "everything" if endpoint_path == "/purge-everything" else "selectors"
+    expected = 1 if scope == "everything" else len(body.get("selectors") or [])
+
     async def call(secondary):
         name = secondary.get("name") or secondary["url"]
         url = f"{secondary['url']}{endpoint_path}"
@@ -275,23 +287,37 @@ async def propagate_to_secondaries(operation_id, endpoint_path, tenant_name, bod
             auth = (secondary["username"], secondary["password"])
         started = time.monotonic()
         body_status = None
+        shards = []
         try:
             def request():
                 return requests.post(url, params=params, json=body, timeout=config.SECONDARY_TIMEOUT_SECONDS, auth=auth)
             response = await asyncio.to_thread(request)
             data = response.json() if response.headers.get("content-type", "").startswith("application/json") else None
-            body_success = data.get("success") is True if isinstance(data, dict) else False
-            body_status = data.get("status") if isinstance(data, dict) else None
-            ok = response.status_code == 200 and body_success and body_status in (None, "success")
-            message = None if ok else response.text[:500]
+            result = data if isinstance(data, dict) else {}
+            body_status = result.get("status")
+            pops = result.get("pops")
+            if (
+                result.get("operationId") == operation_id and result.get("tenant") == tenant_name
+                and result.get("scope") == scope and isinstance(pops, list) and len(pops) == 1
+                and isinstance(pops[0], dict) and isinstance(pops[0].get("shards"), list)
+            ):
+                shards = pops[0]["shards"]
+            ok = (
+                response.status_code == 200 and result.get("success") is True and body_status == "success"
+                and bool(shards) and all(_shard_acknowledged(shard, expected) for shard in shards)
+            )
+            message = None if ok else "Secondary did not acknowledge the requested purge"
         except Exception as exc:
             ok = False
             data = None
-            message = str(exc)
+            # The request URL may contain the primary key.
+            message = f"Secondary purge failed: {type(exc).__name__}"
             response = None
         return {
             "popId": name,
-            "status": body_status if body_status in ("success", "partial", "failed", "not_configured", "skipped") else ("success" if ok else "failed"),
+            "status": "success" if ok else (body_status if body_status in ("partial", "not_configured", "skipped") else "failed"),
+            "shards": shards,
+            "purgedSelectors": expected * sum(_shard_acknowledged(shard, expected) for shard in shards),
             "success": ok,
             "statusCode": response.status_code if response is not None else None,
             "message": message,

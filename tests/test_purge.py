@@ -104,7 +104,28 @@ async def test_secondary_propagation_preserves_partial_status(monkeypatch):
         "status": "partial",
         "success": False,
         "statusCode": 207,
-        "message": '{"success":false,"status":"partial"}',
+        "message": "Secondary did not acknowledge the requested purge",
+        "shards": [],
+        "purgedSelectors": 0,
         "response": {"success": False, "status": "partial"},
         "latencySeconds": results[0]["latencySeconds"],
     }]
+
+
+@pytest.mark.parametrize("reply", [None, {}, {"success": True}, {"success": True, "selectorsApplied": 0},
+                                   {"success": False, "selectorsApplied": 1}])
+async def test_purge_everything_requires_positive_shard_acknowledgement(monkeypatch, reply):
+    class Response:
+        status_code = 200
+        text = ""
+        headers = {"content-type": "application/json"}
+
+        def json(self):
+            return reply
+
+    monkeypatch.setattr(purge.config, "CACHE_ADMIN_ENDPOINTS", "cache1=http://cache1")
+    monkeypatch.setattr(purge.config, "CACHE_ADMIN_BEARER_TOKEN", "secret")
+    monkeypatch.setattr(purge.requests, "post", lambda *args, **kwargs: Response())
+    result = await purge.purge_local("op", "tenant", everything=True)
+    assert result["success"] is False
+    assert result["status"] == "failed"

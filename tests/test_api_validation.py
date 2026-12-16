@@ -9,6 +9,8 @@ def test_validate_cache_config_accepts_safe_fields():
         "origins": [],
         "cache": {
             "enabled": True,
+            "bypassOnCookie": False,
+            "bypassCookieNamePrefixes": ["wordpress_logged_in_", "__Host-id."],
             "mode": "cache_everything",
             "edgeTtl": "1h",
             "respectOriginCacheControl": True,
@@ -18,6 +20,14 @@ def test_validate_cache_config_accepts_safe_fields():
 
 
 @pytest.mark.parametrize("spec,msg", [
+    ({"cache": {"bypassOnCookie": "true"}}, "boolean"),
+    ({"cache": {"bypassCookieNamePrefixes": "session"}}, "list"),
+    ({"cache": {"bypassCookieNamePrefixes": ["a"] * 33}}, "at most 32"),
+    ({"cache": {"bypassCookieNamePrefixes": [None]}}, "bypassCookieNamePrefixes"),
+    ({"cache": {"bypassCookieNamePrefixes": [""]}}, "bypassCookieNamePrefixes"),
+    ({"cache": {"bypassCookieNamePrefixes": ["a" * 129]}}, "bypassCookieNamePrefixes"),
+    ({"cache": {"bypassCookieNamePrefixes": ["sid.*"]}}, "bypassCookieNamePrefixes"),
+    ({"cache": {"bypassCookieNamePrefixes": ["a; return 200;"]}}, "bypassCookieNamePrefixes"),
     ({"cache": {"statusHeader": "Set-Cookie"}}, "sensitive"),
     ({"cache": {"edgeTtl": "60"}}, "duration"),
     ({"cache": {"edgeTtl": "5m"}}, "dynamic TTL"),
