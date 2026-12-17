@@ -332,10 +332,11 @@ async def apply(name, spec):
 async def delete(name, primary_key=""):
     if not IS_PRIMARY and (not ALLOWED_PRIMARY_KEY or not primary_key or primary_key != ALLOWED_PRIMARY_KEY):
         return False, 'Deletes are not allowed on this instance'
-    status, output = await async_subprocess_status_output(
-        'kubectl', 'delete', 'cdntenant.cdn.cloudwm-cdn.com', name, '-n', NAMESPACE, '--wait=false',
-        stderr=subprocess.STDOUT
-    )
+    command = ['kubectl', 'delete', 'cdntenant.cdn.cloudwm-cdn.com', name, '-n', NAMESPACE, '--wait=false']
+    if not IS_PRIMARY:
+        # The primary can retry after the secondary already completed the delete.
+        command.append('--ignore-not-found=true')
+    status, output = await async_subprocess_status_output(*command, stderr=subprocess.STDOUT)
     return (status == 0), output
 
 

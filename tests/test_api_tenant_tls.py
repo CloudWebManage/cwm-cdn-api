@@ -187,3 +187,33 @@ async def test_secondary_delete_requires_non_empty_primary_key(monkeypatch):
 
     assert success is False
     assert message == "Deletes are not allowed on this instance"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_primary", [False, True], ids=["secondary", "primary"])
+async def test_missing_tenant_delete_is_idempotent_only_on_secondary(monkeypatch, is_primary):
+    async def missing_tenant(*args, **kwargs):
+        assert args[:4] == ("kubectl", "delete", "cdntenant.cdn.cloudwm-cdn.com", "tenant1")
+        if "--ignore-not-found=true" in args:
+            return 0, ""
+        return 1, "Error from server (NotFound)"
+
+    monkeypatch.setattr(api, "IS_PRIMARY", is_primary)
+    monkeypatch.setattr(api, "ALLOWED_PRIMARY_KEY", "sync-key")
+    monkeypatch.setattr(api, "async_subprocess_status_output", missing_tenant)
+
+    success, _ = await api.delete("tenant1", primary_key="sync-key")
+
+    assert success is (not is_primary)
+
+
+@pytest.mark.asyncio
+async def test_secondary_delete_propagates_kubernetes_failure(monkeypatch):
+    async def forbidden(*args, **kwargs):
+        return 1, "Error from server (Forbidden)"
+
+    monkeypatch.setattr(api, "IS_PRIMARY", False)
+    monkeypatch.setattr(api, "ALLOWED_PRIMARY_KEY", "sync-key")
+    monkeypatch.setattr(api, "async_subprocess_status_output", forbidden)
+
+    assert await api.delete("tenant1", primary_key="sync-key") == (False, "Error from server (Forbidden)")
