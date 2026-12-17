@@ -106,6 +106,7 @@ def test_redacted_domain_includes_tls_status_without_secrets():
 @pytest.mark.asyncio
 async def test_get_redacts_secrets_and_returns_domain_tls(monkeypatch):
     tenant = {
+        "metadata": {"generation": 1},
         "spec": {
             "domains": [{"name": "test.example.com", "cert": "cert", "key": "key"}],
             "origins": [{"url": "http://origin.example.com"}],
@@ -113,7 +114,7 @@ async def test_get_redacts_secrets_and_returns_domain_tls(monkeypatch):
         "status": {
             "conditions": [
                 {"type": "Progressing", "status": "False"},
-                {"type": "Ready", "status": "True"},
+                {"type": "Ready", "status": "True", "observedGeneration": 1},
                 {"type": "Degraded", "status": "False"},
             ],
             "domainTLS": [{"name": "test.example.com", "mode": "provided", "ready": True}],
@@ -131,6 +132,27 @@ async def test_get_redacts_secrets_and_returns_domain_tls(monkeypatch):
     assert "cert" not in result["domains"][0]
     assert "key" not in result["domains"][0]
     assert result["domains"][0]["tlsStatus"]["ready"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observed,ready", [(1, False), (2, True)])
+async def test_get_waits_for_current_tenant_generation(monkeypatch, observed, ready):
+    tenant = {
+        "metadata": {"generation": 2},
+        "spec": {},
+        "status": {"conditions": [
+            {"type": "Progressing", "status": "False"},
+            {"type": "Ready", "status": "True", "observedGeneration": observed},
+            {"type": "Degraded", "status": "False"},
+        ]},
+    }
+
+    async def fake_status_output(*args, **kwargs):
+        return 0, orjson.dumps(tenant)
+
+    monkeypatch.setattr(api, "async_subprocess_status_output", fake_status_output)
+    success, result = await api.get("tenant1")
+    assert success and result["ready"] is ready
 
 
 @pytest.mark.asyncio

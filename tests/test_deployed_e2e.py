@@ -6,12 +6,15 @@ import orjson
 import dotenv
 import pytest
 import requests
-import itertools
 from retry import retry
 from prometheus_client.parser import text_string_to_metric_families
 
 
 dotenv.load_dotenv()
+
+pytestmark = pytest.mark.skipif(
+    os.getenv("DEPLOYED_E2E") != "yes", reason="Set DEPLOYED_E2E=yes to test the deployed environment",
+)
 
 
 PRIMARY_API_URL = os.getenv("PRIMARY_API_URL")
@@ -26,21 +29,7 @@ SECONDARY_EDGE_DOMAIN = os.getenv("SECONDARY_EDGE_DOMAIN")
 SECONDARY_KUBECONFIG = os.getenv("SECONDARY_KUBECONFIG")
 
 
-EXPECTED_CACHE_IMAGE_TAG = 'f23d29da6311bbfb7e1b27395e81d8a1cd0c40a3'
-EXPECTED_CACHE_ROUTER_IMAGE_TAG = EXPECTED_CACHE_IMAGE_TAG
-EXPECTED_EDGE_COREDNS_IMAGE_TAG = '986f04c2e15e147d00bdd51e8c51bcef3644b13ff806be7d2ff1b261d6dfbae1'
-EXPECTED_EDGE_NGINX_IMAGE_TAG = 'e20b995cdaf10a22146d2032fc90eec6d3eb1eb6'
-EXPECTED_EDGE_ZONEWRITER_IMAGE_TAG = 'latest'
-EXPECTED_OPERATOR_IMAGE_TAG = '18d791b850827e84a2c6f5839837e39815402650'
-
 HTTPBIN_URL = os.getenv('HTTPBIN_URL') or 'https://httpbin.org'
-
-
-def get_pods_image_tag(pods):
-    image_tags = set()
-    for pod in pods:
-        image_tags.add(pod.get('image_tag'))
-    return image_tags.pop() if len(image_tags) == 1 else ', '.join(image_tags)
 
 
 def cdn_request_primary(method, path, **kwargs):
@@ -50,59 +39,50 @@ def cdn_request_primary(method, path, **kwargs):
     )
 
 
-def get_api_status(api_url, username, password):
+def desired_images(kubeconfig, namespace, kind):
+    # Read only workload names, container roles and image references.
+    rows = subprocess.check_output([
+        "kubectl", "--kubeconfig", kubeconfig, "--request-timeout=15s", "-n", namespace, "get", kind,
+        "-o", 'jsonpath={range .items[*]}{.metadata.name}{" "}{.spec.template.spec.containers[0].name}'
+              '{" "}{.spec.template.spec.containers[0].image}{"\\n"}{end}',
+    ], text=True)
+    return {name: (role, image.rsplit(":", 1)[-1]) for name, role, image in (row.split() for row in rows.splitlines())}
+
+
+def get_api_status(api_url, username, password, kubeconfig):
     res = requests.get(f'{api_url}/components-status', auth=(username, password), timeout=10)
     if res.status_code != 200:
         return False, f'Error calling API: {res.status_code} {res.text}'
     res = res.json()
 
-    cache_caches = {k: v for k, v in res.get('cache', {}).items() if k.startswith('cache')}
-    if len(cache_caches) != 3:
-        return False, f'Expected 3 cache caches, got {len(cache_caches)}'
-    cache_image_tag = get_pods_image_tag(list(itertools.chain(*cache_caches.values())))
-    if cache_image_tag != EXPECTED_CACHE_IMAGE_TAG:
-        return False, f'Cache image tag mismatch: expected {EXPECTED_CACHE_IMAGE_TAG}, got {cache_image_tag}'
+    # Workload specs are the desired versions. The API reports the running pods,
+    # which can lag behind, especially for the OnDelete edge DaemonSets.
+    cache = desired_images(kubeconfig, "cdn-cache", "deployments")
+    edge = desired_images(kubeconfig, "cdn-edge", "daemonsets")
+    operator = desired_images(kubeconfig, "cwm-cdn-operator-system", "deployments")
+    shards = [name for name, (role, _) in cache.items() if role == "cache"]
+    if len(shards) != 3:
+        return False, f"Expected 3 cache shards, got {len(shards)}"
 
-    cache_router = res.get('cache', {}).get('router', [])
-    if len(cache_router) != 1:
-        return False, f'Expected 1 router, got {len(cache_router)}'
-    cache_router_image_tag = get_pods_image_tag(cache_router)
-    if cache_router_image_tag != EXPECTED_CACHE_ROUTER_IMAGE_TAG:
-        return False, f'Cache router image tag mismatch: expected {EXPECTED_CACHE_ROUTER_IMAGE_TAG}, got {cache_router_image_tag}'
-
-    edge_coredns = res.get('edge', {}).get('coredns', [])
-    if len(edge_coredns) != 3:
-        return False, f'Expected 3 edge coredns, got {len(edge_coredns)}'
-    edge_coredns_image_tag = get_pods_image_tag(edge_coredns)
-    if edge_coredns_image_tag != EXPECTED_EDGE_COREDNS_IMAGE_TAG:
-        return False, f'Edge coredns image tag mismatch: expected {EXPECTED_EDGE_COREDNS_IMAGE_TAG}, got {edge_coredns_image_tag}'
-
-    edge_nginx = res.get('edge', {}).get('nginx', [])
-    if len(edge_nginx) != 3:
-        return False, f'Expected 3 edge nginx, got {len(edge_nginx)}'
-    edge_nginx_image_tag = get_pods_image_tag(edge_nginx)
-    if edge_nginx_image_tag != EXPECTED_EDGE_NGINX_IMAGE_TAG:
-        return False, f'Edge nginx image tag mismatch: expected {EXPECTED_EDGE_NGINX_IMAGE_TAG}, got {edge_nginx_image_tag}'
-
-    edge_zonewriter = res.get('edge', {}).get('zonewriter', [])
-    if len(edge_zonewriter) != 3:
-        return False, f'Expected 3 edge zonewriter, got {len(edge_zonewriter)}'
-    edge_zonewriter_image_tag = get_pods_image_tag(edge_zonewriter)
-    if edge_zonewriter_image_tag != EXPECTED_EDGE_ZONEWRITER_IMAGE_TAG:
-        return False, f'Edge zonewriter image tag mismatch: expected {EXPECTED_EDGE_ZONEWRITER_IMAGE_TAG}, got {edge_zonewriter_image_tag}'
-
-    operator = res.get('operator', [])
-    if len(operator) != 1:
-        return False, f'Expected 1 operator, got {len(operator)}'
-    operator_image_tag = get_pods_image_tag(operator)
-    if operator_image_tag != EXPECTED_OPERATOR_IMAGE_TAG:
-        return False, f'Operator image tag mismatch: expected {EXPECTED_OPERATOR_IMAGE_TAG}, got {operator_image_tag}'
-
-    return True, ""
+    checks = []
+    for name in [*shards, "router"]:
+        checks.append((name, res["cache"].get(name, []), 1, cache[name][1]))
+    for name in ("coredns", "nginx", "zonewriter"):
+        checks.append((name, res["edge"].get(name, []), 3, edge[f"cdn-edge-{name}"][1]))
+    checks.append(("operator", res["operator"], 1, operator["cwm-cdn-operator-controller-manager"][1]))
+    problems = []
+    for name, pods, count, tag in checks:
+        ready = sum(pod["ready"] for pod in pods)
+        if len(pods) != count or ready != count:
+            problems.append(f"Expected {count} ready {name} pods, got {ready}/{len(pods)}")
+        tags = {pod["image_tag"] for pod in pods}
+        if tags != {tag}:
+            problems.append(f"{name} image tag mismatch: expected {tag}, got {tags}")
+    return not problems, ", ".join(problems)
 
 
 def edge_request(edge_ip, tenant_domain, path):
-    cmd = ['curl', '-vk', '--resolve', f'{tenant_domain}:443:{edge_ip}', '-H', f'Host: {tenant_domain}', f'https://{tenant_domain}/{path}']
+    cmd = ['curl', '-vk', '--noproxy', tenant_domain, '--max-time', '15', '--resolve', f'{tenant_domain}:443:{edge_ip}', '-H', f'Host: {tenant_domain}', f'https://{tenant_domain}/{path}']
     print(' '.join(cmd))
     p = subprocess.run(cmd, capture_output=True, text=True)
     return p.returncode == 0, p.stderr, p.stdout
@@ -160,24 +140,17 @@ def get_metric_sample_labels_from_exec(kubeconfig, pod_name, namespace_name):
     return sample_labels
 
 
-@pytest.mark.skipif(os.getenv("DEPLOYED_E2E") != "yes", reason="Set DEPLOYED_E2E=yes to run deployed E2E tests on live environment")
-def test():
-    if not PRIMARY_API_URL or not PRIMARY_API_USERNAME or not PRIMARY_API_PASSWORD:
-        print('Skipping E2E Tests - primary api creds missing')
-        return
-    if not SECONDARY_API_URL or not SECONDARY_API_USERNAME or not SECONDARY_API_PASSWORD:
-        print('Skipping E2E Tests - secondary api creds missing')
-        return
+@pytest.fixture(scope="module", autouse=True)
+def require_deployed_credentials():
+    for role in ("PRIMARY", "SECONDARY"):
+        for key in ("API_URL", "API_USERNAME", "API_PASSWORD", "KUBECONFIG"):
+            name = f"{role}_{key}"
+            if not os.getenv(name):
+                pytest.fail(f"Missing {name} for DEPLOYED_E2E")
+
+
+def test_tenant_edge_requests_and_metrics():
     print(f'Starting Deployed E2E Tests on Primary: {PRIMARY_API_URL} and Secondary: {SECONDARY_API_URL}')
-    should_fail = False
-    status, message = get_api_status(PRIMARY_API_URL, PRIMARY_API_USERNAME, PRIMARY_API_PASSWORD)
-    if not status:
-        print(f'WARNING! Primary API status check failed: {message}')
-        should_fail = True
-    status, message = get_api_status(SECONDARY_API_URL, SECONDARY_API_USERNAME, SECONDARY_API_PASSWORD)
-    if not status:
-        print(f'WARNING! Secondary API status check failed: {message}')
-        should_fail = True
     with open(os.path.join(os.path.dirname(__file__), 'test_tenant.json'), 'r') as f:
         tenant = orjson.loads(f.read())
     tenant_name = 'de2e-' + uuid.uuid4().hex + '-t'
@@ -242,5 +215,12 @@ def test():
         res = cdn_request_primary('POST', 'delete', params={'cdn_tenant_name': tenant_name})
         assert res.status_code == 200, f'Error deleting test tenant: {res.status_code} {res.text}'
         print('Cleaned up test tenant')
-    if should_fail:
-        pytest.fail('Deployed E2E Tests failed, see messages above')
+
+
+@pytest.mark.parametrize("role", ["primary", "secondary"])
+def test_deployed_components_match_workloads(role):
+    if role == "primary":
+        ok, message = get_api_status(PRIMARY_API_URL, PRIMARY_API_USERNAME, PRIMARY_API_PASSWORD, PRIMARY_KUBECONFIG)
+    else:
+        ok, message = get_api_status(SECONDARY_API_URL, SECONDARY_API_USERNAME, SECONDARY_API_PASSWORD, SECONDARY_KUBECONFIG)
+    assert ok, message

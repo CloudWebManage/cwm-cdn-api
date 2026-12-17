@@ -351,9 +351,12 @@ async def get(name):
             for condition in o.get('status', {}).get('conditions', [])
             if condition['type'] != 'SecondariesSynced' or IS_PRIMARY
         }
+        # Immediately after an update, the previous policy can still be Ready.
+        ready_condition = conditions.get("Ready", {})
         ready = (
             conditions.get("Progressing", {}).get("status") == "False"
-            and conditions.get("Ready", {}).get("status") == "True"
+            and ready_condition.get("status") == "True"
+            and ready_condition.get("observedGeneration") == o["metadata"]["generation"]
             and conditions.get("Degraded", {}).get("status") == "False"
         )
         secondary_sync = _sanitize_secondary_sync(o.get('status', {}).get('secondarySync')) if IS_PRIMARY else None
@@ -498,10 +501,16 @@ async def components_status():
     evaluated_at = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
     try:
         cache_pods = await _get_pods('cdn-cache')
+        cache_shards = []
         for pod in cache_pods:
-            res['cache'].setdefault(pod['metadata']['name'].split('-')[0], []).append(parse_pod_status(pod))
+            metadata = pod['metadata']
+            app = metadata.get('labels', {}).get('app') or metadata['name'].split('-')[0]
+            status = parse_pod_status(pod)
+            res['cache'].setdefault(app, []).append(status)
+            # Shard names are configurable. The chart always names the container "cache".
+            if any(container.get('name') == 'cache' for container in pod['spec']['containers']):
+                cache_shards.append(status)
         cache_router = res['cache'].get('router', [])
-        cache_shards = [pod for name, pods in res['cache'].items() if name.startswith('cache') for pod in pods]
         checks.append(_check_from_pods('cache-router-ready', cache_router, severity='critical'))
         checks.append(_check_from_pods('cache-shards-ready', cache_shards, severity='warning'))
     except Exception as exc:
