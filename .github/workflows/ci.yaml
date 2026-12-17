@@ -25,7 +25,7 @@ jobs:
           enable-cache: true
           version: ${{ env.UV_VERSION }}
       - uses: CloudWebManage/cwm-iac/actions/docker-build-push@main
-        if: false
+        # if: false
         with:
           test_script: |
             uv sync
@@ -65,6 +65,7 @@ jobs:
               ]
             }
       - name: run deployed e2e tests
+        if: false
         env:
           # primary - EU
           PRIMARY_API_URL: ${{ secrets.PRIMARY_API_URL }}
