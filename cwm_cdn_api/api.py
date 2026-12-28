@@ -67,6 +67,12 @@ def validate_origins(origins):
         raise ValueError("At least one origin is required")
     for origin in origins:
         parse_origin_url(origin.get("url", ""))
+        health = origin.get("healthCheck", {})
+        if not isinstance(health, dict):
+            raise ValueError("healthCheck must be an object")
+        for field in ("healthyThreshold", "unhealthyThreshold"):
+            if field in health and (type(health[field]) is not int or not 1 <= health[field] <= 10):
+                raise ValueError(f"healthCheck.{field} must be an integer between 1 and 10")
     if len(origins) > 1:
         for origin in origins:
             parsed = parse_origin_url(origin.get("url", ""))
