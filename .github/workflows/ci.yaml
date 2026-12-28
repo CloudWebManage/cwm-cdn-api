@@ -98,11 +98,11 @@ jobs:
             -i /tmp/bastion_ssh_key \
             ${{ secrets.SECONDARY_BASTION_SSH_USER_HOST }}
           echo "${PRIMARY_KUBECONFIG}" \
-            | sed -E 's|server: http.*$|server: https://localhost:6443|' \
+            | sed -E 's|server: http.*$|server: https://127.0.0.1:6443|' \
             > /tmp/primary_kubeconfig
           export PRIMARY_KUBECONFIG=/tmp/primary_kubeconfig
           echo "${SECONDARY_KUBECONFIG}" \
-            | sed -E 's|server: http.*$|server: https://localhost:6444|' \
+            | sed -E 's|server: http.*$|server: https://127.0.0.1:6444|' \
             > /tmp/secondary_kubeconfig
           export SECONDARY_KUBECONFIG=/tmp/secondary_kubeconfig
           KUBECONFIG=$PRIMARY_KUBECONFIG kubectl get nodes
