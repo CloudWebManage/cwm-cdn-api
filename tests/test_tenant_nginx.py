@@ -102,10 +102,15 @@ def assert_domain_server_config(i, certs_path, cert, key):
 def expected_domain_server_config(tenant_nginx_entrypoint, i, certs_path, name, tenant_name, access_log_config='access_log off;', tls_protocols='TLSv1.2 TLSv1.3', redirect=False):
     cert_path = os.path.join(certs_path, f"tls{i}.crt")
     key_path = os.path.join(certs_path, f"tls{i}.key")
+    forwarding_headers = "\n        ".join([
+        "proxy_set_header X-Forwarded-For $remote_addr;",
+        "proxy_set_header X-Real-IP $remote_addr;",
+        'proxy_set_header Forwarded "";',
+    ])
     https_config = tenant_nginx_entrypoint.replace_keys(tenant_nginx_entrypoint.DOMAIN_CONF_TEMPLATE, {
         "__PROXY_PROTOCOL__": "",
         "__FRONT_REAL_IP_CONFIG__": "",
-        "__FRONT_FORWARDING_HEADERS__": "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+        "__FRONT_FORWARDING_HEADERS__": forwarding_headers,
         "__SERVER_NAME__": name,
         "__CERT_PATH__": cert_path,
         "__KEY_PATH__": key_path,
@@ -123,7 +128,7 @@ def expected_domain_server_config(tenant_nginx_entrypoint, i, certs_path, name, 
         http_location_config = "return 308 https://$host$request_uri;"
     else:
         http_location_config = tenant_nginx_entrypoint.replace_keys(tenant_nginx_entrypoint.DOMAIN_HTTP_PROXY_LOCATION_CONFIG_TEMPLATE, {
-            "__FRONT_FORWARDING_HEADERS__": "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+            "__FRONT_FORWARDING_HEADERS__": forwarding_headers,
             "__TENANT_NAME__": tenant_name,
             "__CDN_CACHE_ROUTER__": tenant_nginx_entrypoint.CDN_CACHE_ROUTER,
             "__ACCESS_LOG_CONFIG__": access_log_config,
@@ -226,6 +231,25 @@ def test_get_url_host_scheme(tenant_nginx_entrypoint, url, expected_host, expect
         host, scheme = tenant_nginx_entrypoint.get_url_host_scheme(url)
         assert host == expected_host
         assert scheme == expected_scheme
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+def test_forward_one_address_to_both_origin_schemes(tmpdir, tenant_nginx_entrypoint, trusted):
+    conf = tenant_nginx_entrypoint.get_default_conf(tmpdir, {
+        **TEST_TENANT, **TEST_DOMAIN0, **TEST_ORIGIN0,
+        "CWM_CDN_TRUSTED_CLIENT_IP_ENABLED": str(trusted),
+        "CWM_CDN_TRUSTED_PROXY_CIDRS": "192.0.2.1/32",
+    })
+    front, origin = conf.split("listen 80 default_server;")
+    assert "set_real_ip_from 127.0.0.1/32;" not in front
+    assert front.count("set_real_ip_from 192.0.2.1/32;") == (2 if trusted else 0)
+    assert "set_real_ip_from 127.0.0.1/32;" in origin
+    assert "real_ip_recursive off;" in origin
+    assert "$proxy_add_x_forwarded_for" not in conf
+    for header in ("X-Real-IP", "X-Forwarded-For"):
+        assert front.count(f"proxy_set_header {header} $remote_addr;") == 2
+        assert origin.count(f"proxy_set_header {header} $origin_client_ip;") == 2
+    assert conf.count('proxy_set_header Forwarded "";') == 4
 
 
 def test_get_origin_server_config(tenant_nginx_entrypoint):

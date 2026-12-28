@@ -230,6 +230,20 @@ server {
     server_name  _;
     __SERVER_NGINX_CONFIG__
 
+    # Internal hop only. A shard connects over the private network and
+    # direct bypass connects over loopback. Never walk a client-supplied chain.
+    set_real_ip_from 127.0.0.1/32;
+    set_real_ip_from 10.0.0.0/8;
+    set_real_ip_from 172.16.0.0/12;
+    real_ip_header X-Forwarded-For;
+    real_ip_recursive off;
+    # Accept only the single address emitted by this tenant's front.
+    # Default-server requests without a consistent handoff keep the TCP peer.
+    set $origin_client_ip $realip_remote_addr;
+    if ($http_x_cwmcdn_tenant_name = "__TENANT_NAME__") { set $origin_client_ip $remote_addr; }
+    if ($http_x_forwarded_for != $remote_addr) { set $origin_client_ip $realip_remote_addr; }
+    if ($http_x_real_ip != $remote_addr) { set $origin_client_ip $realip_remote_addr; }
+
     set $origin_index "";
     set $origin_name "";
     set $origin_host "";
@@ -322,12 +336,9 @@ server {
         proxy_set_header Host $origin_host;
         proxy_set_header X-Forwarded-Proto $origin_scheme;
         proxy_set_header X-Request-ID $request_id;
-        set_real_ip_from  172.0.0.0/8;
-        set_real_ip_from  10.0.0.0/8;
-        real_ip_header    X-Forwarded-For;
-        real_ip_recursive on;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Real-IP $origin_client_ip;
+        proxy_set_header X-Forwarded-For $origin_client_ip;
+        proxy_set_header Forwarded "";
         proxy_next_upstream error timeout http_500 http_502 http_503 http_504;
         proxy_next_upstream_tries __PROXY_NEXT_UPSTREAM_TRIES__;
         __LOCATION_NGINX_CONFIG__
@@ -341,12 +352,9 @@ server {
         proxy_set_header X-Request-ID $request_id;
         proxy_ssl_server_name on;
         proxy_ssl_name $origin_sni;
-        set_real_ip_from  172.0.0.0/8;
-        set_real_ip_from  10.0.0.0/8;
-        real_ip_header    X-Forwarded-For;
-        real_ip_recursive on;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Real-IP $origin_client_ip;
+        proxy_set_header X-Forwarded-For $origin_client_ip;
+        proxy_set_header Forwarded "";
         proxy_next_upstream error timeout http_500 http_502 http_503 http_504;
         proxy_next_upstream_tries __PROXY_NEXT_UPSTREAM_TRIES__;
         __LOCATION_NGINX_CONFIG__
@@ -739,13 +747,13 @@ def get_domain_server_config(i, domain, certs_path, tenant_name, access_log_conf
     if policy_server_config:
         server_nginx_config = policy_server_config
     assert len(domain) == 0, f"Unknown domain configuration keys: {', '.join(domain.keys())}"
-    forwarding_headers = "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;"
-    if proxy_cidrs:
-        forwarding_headers = "\n        ".join([
-            "proxy_set_header X-Forwarded-For $remote_addr;",
-            "proxy_set_header X-Real-IP $remote_addr;",
-            'proxy_set_header Forwarded "";',
-        ])
+    # With edge trust disabled, remote_addr is the TCP peer. Never carry
+    # visitor-supplied forwarding chains into the internal proxy.
+    forwarding_headers = "\n        ".join([
+        "proxy_set_header X-Forwarded-For $remote_addr;",
+        "proxy_set_header X-Real-IP $remote_addr;",
+        'proxy_set_header Forwarded "";',
+    ])
     server_config = DOMAIN_CONF_TEMPLATE
     server_config = replace_keys(server_config, {
         "__SERVER_NAME__": name,
