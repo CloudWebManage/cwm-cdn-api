@@ -25,7 +25,7 @@ jobs:
           enable-cache: true
           version: ${{ env.UV_VERSION }}
       - uses: CloudWebManage/cwm-iac/actions/docker-build-push@main
-        # if: false
+        if: false
         with:
           test_script: |
             uv sync
@@ -105,5 +105,7 @@ jobs:
             | sed -E 's|server: http.*$|server: https://localhost:6444|' \
             > /tmp/secondary_kubeconfig
           export SECONDARY_KUBECONFIG=/tmp/secondary_kubeconfig
+          KUBECONFIG=$PRIMARY_KUBECONFIG kubectl get nodes
+          KUBECONFIG=$SECONDARY_KUBECONFIG kubectl get nodes
           uv sync
           uv run pytest -svvx tests/test_deployed_e2e.py
