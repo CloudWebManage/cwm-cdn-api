@@ -12,6 +12,10 @@ DEFAULT_CONF_ROUTER_TEMPLATE = '''
 upstream cache {
   hash $http_x_cwmcdn_tenant_name$request_uri consistent;
 __NGINX_UPSTREAM_CACHE_SERVERS__
+  keepalive 64;
+  keepalive_timeout 10s;
+  keepalive_requests 500;
+  keepalive_time 2m;
 }
 
 __NGINX_HTTP_CONFIGS__
@@ -21,6 +25,9 @@ server {
     server_name  _;
     __NGINX_SERVER_CONFIGS__
     location / {
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_connect_timeout 3s;
         proxy_pass http://cache$request_uri;
         __NGINX_LOCATION_CONFIGS__
     }
@@ -69,19 +76,28 @@ server {
         set_by_lua_block $cwmcdn_authorized {
             return ngx.var.http_authorization ~= nil and "1" or "0"
         }
-        proxy_cache_bypass $cwmcdn_authorized;
+        set_by_lua_block $cwmcdn_range {
+            return ngx.var.http_range ~= nil and "1" or "0"
+        }
+        proxy_cache_bypass $cwmcdn_authorized $cwmcdn_range;
+        proxy_no_cache $cwmcdn_range;
         proxy_no_cache $cwmcdn_auth_no_store;
         # Retire pre-fix entries, including those persisted on hostPath.
         set $cwmcdn_purge_token "|v2|$http_x_cwmcdn_cache_cookie_policy|";
         proxy_set_header X-CWMCDN-Cache-Cookie-Policy "";
         __PURGE_RUNTIME_LOCATION_CONFIG__
         header_filter_by_lua_block {
+          -- Independent of the tenant's optional response header. Replace any
+          -- origin value, including on hits from before the metrics rollout.
+          ngx.header["X-CWMCDN-Internal-Cache"] = ngx.var.upstream_cache_status or "unknown"
           local header_name = ngx.var.http_x_cwmcdn_cache_status_header or ""
           if header_name ~= "" and header_name:match("^[!#$%%&'*+.^_`|~0-9A-Za-z-]+$") then
             local lower = header_name:lower()
             local blocked = {
               ["authorization"] = true,
               ["cookie"] = true,
+              ["x-cwmcdn-internal-cache"] = true,
+              ["x-accel-expires"] = true,
               ["set-cookie"] = true,
               ["host"] = true,
               ["connection"] = true,
