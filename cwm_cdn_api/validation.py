@@ -3,7 +3,7 @@ import os
 import re
 
 HTTP_FIELD_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
-DURATION_RE = re.compile(r"^(\d+)(s|m|h|d)$")
+DURATION_RE = re.compile(r"^([0-9]+)(s|m|h|d)$")
 NGINX_SIZE_RE = re.compile(r"^(\d+)([kKmMgG])?$")
 METHOD_RE = re.compile(r"^[A-Z]+$")
 GLOB_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/%:@+*,=-]*$")
@@ -17,7 +17,7 @@ MAX_CIDRS = 100
 HOP_BY_HOP_OR_SENSITIVE_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "transfer-encoding", "upgrade", "authorization",
-    "cookie", "set-cookie", "host", "x-cwmcdn-tenant-name",
+    "cookie", "set-cookie", "host", "x-cwmcdn-tenant-name", "x-cwmcdn-internal-cache", "x-accel-expires",
     "x-cwmcdn-cache-cookie-policy", "x-cwmcdn-cache-enabled", "x-cwmcdn-cache-edge-ttl-seconds",
     "x-cwmcdn-cache-respect-origin-cache-control", "x-cwmcdn-cache-status-header",
 }
@@ -54,7 +54,7 @@ def _validate_bool(value, context):
 def parse_duration_seconds(value, context, min_seconds=1, max_seconds=30 * 24 * 60 * 60):
     if not isinstance(value, str):
         raise ValueError(f"{context} must be a duration string")
-    match = DURATION_RE.match(value)
+    match = DURATION_RE.fullmatch(value)
     if not match:
         raise ValueError(f"{context} must use s, m, h, or d duration syntax")
     amount = int(match.group(1))
@@ -70,7 +70,7 @@ def validate_http_field_name(value, context):
         raise ValueError(f"{context} must be a string")
     if value == "":
         return
-    if not HTTP_FIELD_NAME_RE.match(value):
+    if not HTTP_FIELD_NAME_RE.fullmatch(value):
         raise ValueError(f"{context} must be a valid HTTP field name")
     if value.lower() in HOP_BY_HOP_OR_SENSITIVE_HEADERS:
         raise ValueError(f"{context} must not be hop-by-hop, sensitive, or an internal CDN header")
@@ -83,8 +83,9 @@ def validate_cache_config(cache):
         raise ValueError("cache must be an object")
     _reject_unknown(cache, {
         "enabled", "mode", "edgeTtl", "respectOriginCacheControl", "statusHeader",
-        "bypassOnCookie", "bypassCookieNamePrefixes",
+        "bypassOnCookie", "bypassCookieNamePrefixes", "bypassPaths",
     }, "cache")
+    _validate_named_paths(cache.get("bypassPaths", []), "cache.bypassPaths")
     if "bypassOnCookie" in cache:
         _validate_bool(cache["bypassOnCookie"], "cache.bypassOnCookie")
     prefixes = cache.get("bypassCookieNamePrefixes", [])
@@ -98,13 +99,9 @@ def validate_cache_config(cache):
     if "mode" in cache and cache["mode"] != "cache_everything":
         raise ValueError("cache.mode must be cache_everything")
     if "edgeTtl" in cache:
-        edge_ttl_seconds = parse_duration_seconds(cache["edgeTtl"], "cache.edgeTtl")
-        if edge_ttl_seconds != 3600:
-            raise ValueError("cache.edgeTtl values other than 1h require cache-layer dynamic TTL support")
+        parse_duration_seconds(cache["edgeTtl"], "cache.edgeTtl", min_seconds=300)
     if "respectOriginCacheControl" in cache:
         _validate_bool(cache["respectOriginCacheControl"], "cache.respectOriginCacheControl")
-        if cache["respectOriginCacheControl"] is False:
-            raise ValueError("cache.respectOriginCacheControl=false requires cache-layer origin-header override support")
     if "statusHeader" in cache:
         validate_http_field_name(cache["statusHeader"], "cache.statusHeader")
 
@@ -135,6 +132,9 @@ def _validate_glob_path(value, context):
         raise ValueError(f"{context} contains unsafe characters")
     if len(value) > 512:
         raise ValueError(f"{context} is too long")
+    # Keep admission consistent with the operator's normalized path rules.
+    if any(part in (".", "..") for part in value.split("/")) or re.search(r"%(2e|2f|5c)", value, re.I):
+        raise ValueError(f"{context} contains unsafe path segments")
 
 
 def trusted_client_ip_enabled():
@@ -162,6 +162,23 @@ def _require_unique_names(items, context):
         raise ValueError(f"{context} names must be unique")
 
 
+def _validate_named_paths(rules, context):
+    if not isinstance(rules, list) or len(rules) > MAX_SECURITY_URL_BLOCK_RULES:
+        raise ValueError(f"{context} must be a list of at most {MAX_SECURITY_URL_BLOCK_RULES} rules")
+    for i, rule in enumerate(rules):
+        if not isinstance(rule, dict) or not isinstance(rule.get("match"), dict):
+            raise ValueError(f"{context}[{i}] requires a match object")
+        _reject_unknown(rule, {"name", "match"}, f"{context}[{i}]")
+        if isinstance(rule.get("name"), str) and len(rule["name"]) > 63:
+            raise ValueError(f"{context}[{i}].name is too long")
+        match = rule["match"]
+        _reject_unknown(match, {"type", "path"}, f"{context}[{i}].match")
+        if match.get("type") != "glob":
+            raise ValueError(f"{context} match.type must be glob")
+        _validate_glob_path(match.get("path"), f"{context}[{i}].match.path")
+    _require_unique_names(rules, context)
+
+
 def validate_security_policy(security):
     if security is None:
         return
@@ -180,17 +197,7 @@ def validate_security_policy(security):
     _validate_methods(methods.get("block", []), "security.methods.block")
     urls = security.get("urls") or {}
     _reject_unknown(urls, {"block"}, "security.urls")
-    block_rules = urls.get("block", [])
-    if len(block_rules) > MAX_SECURITY_URL_BLOCK_RULES:
-        raise ValueError(f"security.urls.block may contain at most {MAX_SECURITY_URL_BLOCK_RULES} rules")
-    _require_unique_names(block_rules, "security.urls.block")
-    for i, rule in enumerate(block_rules):
-        _reject_unknown(rule, {"name", "match"}, f"security.urls.block[{i}]")
-        match = rule.get("match") or {}
-        _reject_unknown(match, {"type", "path"}, f"security.urls.block[{i}].match")
-        if match.get("type") != "glob":
-            raise ValueError("security.urls.block match.type must be glob")
-        _validate_glob_path(match.get("path"), f"security.urls.block[{i}].match.path")
+    _validate_named_paths(urls.get("block", []), "security.urls.block")
     rate_limit = security.get("rateLimit") or {}
     _reject_unknown(rate_limit, {"enabled", "requests", "period", "burst", "key", "action"}, "security.rateLimit")
     if rate_limit.get("enabled"):
