@@ -85,12 +85,14 @@ jobs:
           chmod 600 /tmp/bastion_ssh_key
           ssh -fNT \
             -o ExitOnForwardFailure=yes -o ConnectTimeout=10 \
+            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
             -L 127.0.0.1:6443:${{ secrets.PRIMARY_CONTROLPLANE_IP }}:6443 \
             -p ${{ secrets.PRIMARY_BASTION_SSH_PORT }} \
             -i /tmp/bastion_ssh_key \
             ${{ secrets.PRIMARY_BASTION_SSH_USER_HOST }}
           ssh -fNT \
             -o ExitOnForwardFailure=yes -o ConnectTimeout=10 \
+            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
             -L 127.0.0.1:6444:${{ secrets.SECONDARY_CONTROLPLANE_IP }}:6443 \
             -p ${{ secrets.SECONDARY_BASTION_SSH_PORT }} \
             -i /tmp/bastion_ssh_key \
