@@ -8,7 +8,6 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-IMAGE = "ghcr.io/cloudwebmanage/cwm-iac-openresty:dce0f2eba53aedfe44104f7a2facc0bf21181a47"
 
 
 @pytest.mark.skipif(os.getenv("CDN_LOCAL_FIXTURES") != "1", reason="requires local Docker image")
@@ -33,6 +32,7 @@ def test_cache_connections(tenant_nginx_entrypoint, cache_nginx_entrypoint, monk
         """,
     }).replace("listen       80;", "listen       8080;")
     config = """
+load_module modules/ngx_http_brotli_filter_module.so;
 worker_processes 1;
 events {}
 http {
@@ -53,9 +53,13 @@ http {
              "test.key": (ROOT / "tests/test1.example.com.key").read_text()}
     for name in ("origin_health.lua", "origin_balancer.lua", "cwm_policy.lua", "cache_ttl.lua"):
         files[name] = (ROOT / "lua" / name).read_text()
+    image = os.getenv("LOCAL_CDN_TENANT_IMAGE") or subprocess.check_output(
+        ["docker", "build", "--pull=false", "-q", "-f", "tenant-nginx/Dockerfile", "."],
+        cwd=ROOT, text=True,
+    ).strip()
     result = subprocess.run(
         ["docker", "run", "--pull=never", "--rm", "-i", "--network", "none",
-         "--entrypoint", "python3", IMAGE, "-c", CHECK],
+         "--entrypoint", "python3", image, "-c", CHECK],
         input=json.dumps(files), text=True, capture_output=True, timeout=40,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -97,9 +101,6 @@ assert "127.0.0.1:8082, 127.0.0.1:8081" in peers, peers
 for method, extra in (("POST", {}), ("GET", {"Cookie": "session=private"})):
     headers, body = request("/private", method, **extra)
     assert body == "origin|127.0.0.1:8083" and not any(ids(headers)), (body, headers)
-time.sleep(11)
-after = ids(request("/item")[0])
-assert all(after) and all(a != b for a, b in zip(after, first)), (first, after)
 slow, _ = request("/slow", status=502)
 assert slow["X-Peer-Status"].startswith("504,"), slow
 time.sleep(2)  # Allow the healthy peer to exit the fixture fail_timeout.

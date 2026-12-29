@@ -139,3 +139,17 @@ describe("origin_health", function()
         end)
     end)
 end)
+
+describe("health threshold limits", function()
+    it("changes state only on the configured consecutive probe", function()
+        local origin = {health = {healthy_threshold = 1, unhealthy_threshold = 10}}
+        local state = {healthy = true}
+        for _ = 1, 9 do
+            state = origin_health.apply_check_result(origin, state, false)
+            assert.is_true(state.healthy)
+        end
+        state = origin_health.apply_check_result(origin, state, false)
+        assert.is_false(state.healthy)
+        assert.is_true(origin_health.apply_check_result(origin, state, true).healthy)
+    end)
+end)

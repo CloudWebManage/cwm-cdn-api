@@ -71,8 +71,8 @@ def validate_origins(origins):
         if not isinstance(health, dict):
             raise ValueError("healthCheck must be an object")
         for field in ("healthyThreshold", "unhealthyThreshold"):
-            if field in health and (type(health[field]) is not int or not 1 <= health[field] <= 10):
-                raise ValueError(f"healthCheck.{field} must be an integer between 1 and 10")
+            if field in health and (type(health[field]) is not int or not 1 <= health[field] <= 2147483647):
+                raise ValueError(f"healthCheck.{field} must be a positive int32")
     if len(origins) > 1:
         for origin in origins:
             parsed = parse_origin_url(origin.get("url", ""))
@@ -208,6 +208,13 @@ def validate_spec(spec):
             raise ValueError(f'domains[{i}] must be an object')
         if not domain.get('name'):
             raise ValueError(f'domains[{i}].name is required')
+        # The operator uppercases domain.config keys when rendering D<n>_*.
+        config = domain.get("config", {})
+        if not isinstance(config, dict):
+            raise ValueError(f"domains[{i}].config must be an object")
+        modes = [value for key, value in config.items() if key.upper() == "COMPRESSION"]
+        if len(modes) > 1 or (modes and modes[0] not in ("auto", "br", "gzip", "off")):
+            raise ValueError(f"domains[{i}].config.compression must be one of auto, br, gzip, off")
         if 'tls' in domain and domain['tls'] is not None and not isinstance(domain['tls'], dict):
             raise ValueError(f'domains[{i}].tls must be an object')
         tls, mode, min_version, max_version = _domain_tls(domain)

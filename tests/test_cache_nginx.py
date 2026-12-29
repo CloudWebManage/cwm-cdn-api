@@ -30,6 +30,13 @@ def test_get_default_conf_router(cache_nginx_entrypoint):
     )
 
 
+def test_router_keeps_consistent_hash_and_original_uri(cache_nginx_entrypoint):
+    router = cache_nginx_entrypoint.get_router_default_conf({"NGINX_UPSTREAM_CACHE_SERVERS": "server shard:80;"})
+    assert "hash $http_x_cwmcdn_tenant_name$request_uri consistent;" in router
+    assert "server shard:80;" in router
+    assert "proxy_pass http://cache$request_uri;" in router
+
+
 def test_get_default_conf_cache(cache_nginx_entrypoint):
     assert cache_nginx_entrypoint.get_default_conf({
         "TYPE": "cache",
@@ -52,7 +59,10 @@ def test_get_default_conf_cache(cache_nginx_entrypoint):
 @pytest.mark.parametrize("purge", ["true", "false"])
 def test_auth_and_status_do_not_depend_on_admin_server(cache_nginx_entrypoint, purge):
     conf = cache_nginx_entrypoint.get_default_conf({"TYPE": "cache", "ENABLE_PURGE_RUNTIME": purge})
-    assert "proxy_cache_bypass $cwmcdn_authorized;" in conf
+    assert "proxy_cache_bypass $cwmcdn_authorized $cwmcdn_range;" in conf
+    assert "proxy_set_header Range $http_range;" in conf
+    assert "proxy_set_header If-Range $http_if_range;" in conf
+    assert "proxy_no_cache $cwmcdn_range;" in conf
     assert "proxy_no_cache $cwmcdn_auth_no_store;" in conf
     assert conf.count("header_filter_by_lua_block") == 1
     assert 'set $cwmcdn_purge_token "|v2|$http_x_cwmcdn_cache_cookie_policy|";' in conf

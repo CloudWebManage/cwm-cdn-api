@@ -20,7 +20,11 @@ lua_ssl_verify_depth 5;'''
 DOMAIN_CONF_TEMPLATE = '''
 server {
     listen 443 ssl__PROXY_PROTOCOL__;
+    http2 on;
     __FRONT_REAL_IP_CONFIG__
+    header_filter_by_lua_block {
+        require("cwm_policy").guard_compression()
+    }
     server_name  __SERVER_NAME__;
     ssl_certificate __CERT_PATH__;
     ssl_certificate_key __KEY_PATH__;
@@ -28,10 +32,12 @@ server {
     __SERVER_NGINX_CONFIG__
     __EXTRA_LOCATION_NGINX_CONFIG__
     location / {
+        set $cdn_layer front;
         __ACCESS_LOG_CONFIG__
         __FRONT_FORWARDING_HEADERS__
         proxy_set_header X-Request-ID $request_id;
         __POLICY_LOCATION_NGINX_CONFIG__
+        __COMPRESSION_CONFIG__
         __CACHE_ROUTING_NGINX_CONFIG__
         __LOCATION_NGINX_CONFIG__
     }
@@ -40,7 +46,10 @@ server {
 
 
 CACHE_ENABLED_LOCATION_CONFIG_TEMPLATE = '''
-        proxy_pass __CDN_CACHE_ROUTER__;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $cwm_router_host;
+        __ROUTER_PROXY__
         proxy_set_header X-CWMCDN-Tenant-Name __TENANT_NAME__;
         proxy_set_header X-CWMCDN-Cache-Enabled true;
         proxy_set_header X-CWMCDN-Cache-Mode __CACHE_MODE__;
@@ -49,7 +58,7 @@ CACHE_ENABLED_LOCATION_CONFIG_TEMPLATE = '''
         proxy_set_header X-CWMCDN-Cache-Respect-Origin-Cache-Control __CACHE_RESPECT_ORIGIN_CACHE_CONTROL__;
         proxy_set_header X-CWMCDN-Cache-Status-Header __CACHE_STATUS_HEADER__;
         __CACHE_BYPASS_CHECK__
-        if (__CACHE_BYPASS_CONDITION__) {
+        if ($cwmcdn_bypass_cache) {
             __CACHE_BYPASS_ADD_HEADER__
             proxy_pass http://127.0.0.1:80;
         }
@@ -85,6 +94,9 @@ DOMAIN_HTTP_CONF_TEMPLATE = '''
 server {
     listen 80;
     __FRONT_REAL_IP_CONFIG__
+    header_filter_by_lua_block {
+        require("cwm_policy").guard_compression()
+    }
     server_name  __SERVER_NAME__;
     __SERVER_NGINX_CONFIG__
     __EXTRA_LOCATION_NGINX_CONFIG__
@@ -94,6 +106,8 @@ server {
         try_files $uri =404;
     }
     location / {
+        set $cdn_layer front;
+        __ACCESS_LOG_CONFIG__
         __HTTP_LOCATION_CONFIG__
     }
 }
@@ -101,10 +115,10 @@ server {
 
 
 DOMAIN_HTTP_PROXY_LOCATION_CONFIG_TEMPLATE = '''
-        __ACCESS_LOG_CONFIG__
         __FRONT_FORWARDING_HEADERS__
         proxy_set_header X-Forwarded-Proto http;
         __POLICY_LOCATION_NGINX_CONFIG__
+        __COMPRESSION_CONFIG__
         __CACHE_ROUTING_NGINX_CONFIG__
 '''
 
@@ -116,7 +130,14 @@ include /etc/nginx/metrics_shared_dict.conf;
 
 init_worker_by_lua_block {
     dofile("/etc/nginx/metrics_init.lua")
+    local labels = {"layer", "status", "cache_status"}
+    cdn_requests = prometheus:counter("cdn_http_requests_total", "Tenant HTTP responses", labels)
+    cdn_bytes = prometheus:counter("cdn_http_response_bytes_total", "HTTP response body bytes sent", labels)
 
+    prometheus:gauge("cdn_metrics_ready", "Tenant counter instrumentation loaded"):set(1)
+
+    -- Probe once per pod. All workers read the same consecutive counters.
+    if ngx.worker.id() ~= 0 then return end
     local origin_health = require "origin_health"
     local origins = __ORIGINS_LUA__
     local health = ngx.shared.origin_health
@@ -177,7 +198,7 @@ init_worker_by_lua_block {
 
     for _, origin in ipairs(origins) do
         if origin.health.enabled then
-            health:set(origin.key .. ":healthy", 1)
+            health:add(origin.key .. ":healthy", 1)
             local ok, err = ngx.timer.at(0, check_origin, origin)
             if not ok then
                 ngx.log(ngx.ERR, "failed to start origin health check for ", origin.name, ": ", err)
@@ -230,6 +251,29 @@ server {
     server_name  _;
     __SERVER_NGINX_CONFIG__
 
+    # The shard consumes this internal header before deciding whether to store.
+    # A direct front proxy also consumes it, so it never reaches the visitor.
+    header_filter_by_lua_block {
+        ngx.header["X-Accel-Expires"] = "0"
+        -- During a rolling change the front and origin proxy can belong to
+        -- different revisions. Never populate one policy's key using another.
+        if ngx.var.http_x_cwmcdn_cache_edge_ttl_seconds ~= "__EDGE_SECONDS__"
+            or ngx.var.http_x_cwmcdn_cache_respect_origin_cache_control ~= "__RESPECT_ORIGIN__" then
+            return
+        end
+        local headers, err = ngx.resp.get_headers()
+        local ttl = require "cache_ttl"
+        local seconds = ttl.seconds(__EDGE_SECONDS__, __RESPECT_ORIGIN__, {
+            status = ngx.status, control = headers["cache-control"],
+            expires = headers.expires, age = headers.age, set_cookie = headers["set-cookie"],
+            content_range = headers["content-range"], content_type = ngx.var.sent_http_content_type,
+            range = ngx.var.http_range, authorization = ngx.var.http_authorization,
+            truncated = err ~= nil,
+        }, ngx.time(), ngx.parse_http_time)
+        ngx.header["X-Accel-Expires"] = tostring(seconds)
+    }
+
+    set $cdn_layer origin;
     # Internal hop only. A shard connects over the private network and
     # direct bypass connects over loopback. Never walk a client-supplied chain.
     set_real_ip_from 127.0.0.1/32;
@@ -376,11 +420,12 @@ log_format json_escaped escape=json
     '"method":"$request_method",'
     '"request_path":"$uri",'
     '"bytes_sent":$body_bytes_sent,'
+    '"bytes_sent_including_headers":$bytes_sent,'
     '"request_duration_seconds":$request_time,'
     '"client_ip":"$remote_addr",'
     '"proxy_source_ip":"$realip_remote_addr",'
     '"user_agent":"$http_user_agent",'
-    '"cache_status":"$upstream_http_x_cwm_cache_status",'
+    '"cache_status":"$cdn_cache_status",'
     '"selected_origin":"unknown",'
     '"request_id":"$request_id",'
     '"time_local":"$time_local",'
@@ -423,19 +468,21 @@ def replace_keys(base, d):
 
 
 def validate_header_name(value):
-    assert value == "" or HTTP_FIELD_NAME_RE.match(value), f"Invalid cache status header name: {value}"
-    assert value.lower() not in ("set-cookie", "cookie", "authorization", "host"), f"Unsafe cache status header name: {value}"
+    assert value == "" or HTTP_FIELD_NAME_RE.fullmatch(value), f"Invalid cache status header name: {value}"
+    assert value.lower() not in ("set-cookie", "cookie", "authorization", "host",
+                                 "x-cwmcdn-internal-cache", "x-accel-expires"), f"Unsafe cache status header name: {value}"
 
 
 def get_cache_config(env, policy=None):
     status_header = env.get("CACHE_STATUS_HEADER", "X-CWM-Cache-Status")
     validate_header_name(status_header)
     edge_ttl = int(env.get("CACHE_EDGE_TTL_SECONDS", "3600"))
-    assert 1 <= edge_ttl <= 30 * 24 * 60 * 60, "CACHE_EDGE_TTL_SECONDS must be between 1 and 2592000"
+    assert 300 <= edge_ttl <= 30 * 24 * 60 * 60, "CACHE_EDGE_TTL_SECONDS must be between 300 and 2592000"
     mode = env.get("CACHE_MODE", "cache_everything")
     assert mode == "cache_everything", "CACHE_MODE must be cache_everything"
     cache = (policy or {}).get("cache") or {}
     return {
+        "bypass_paths": cache.get("bypassPaths", []),
         "cookie_policy": {
             "bypassOnCookie": cache.get("bypassOnCookie", False),
             "bypassCookieNamePrefixes": cache.get("bypassCookieNamePrefixes", []),
@@ -448,6 +495,32 @@ def get_cache_config(env, policy=None):
     }
 
 
+def cache_router():
+    # This is a static service URL, resolved at startup as before.
+    url = urlsplit(CDN_CACHE_ROUTER)
+    if (url.scheme not in ("http", "https") or not url.hostname
+            or not re.fullmatch(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::[0-9]+)?", url.netloc)
+            or url.port == 0 or not re.fullmatch(r"[A-Za-z0-9._~%/-]*", url.path)
+            or url.query or url.fragment):
+        raise ValueError("CDN_CACHE_ROUTER must be an HTTP(S) service URL with optional port and path")
+    return url
+
+
+def cache_router_upstream():
+    url = cache_router()
+    port = url.port or (443 if url.scheme == "https" else 80)
+    host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
+    # Keep the original proxy Host, including for direct-to-origin bypasses.
+    return f'''upstream cwm_cache_router {{
+    server {host}:{port};
+    keepalive 16;
+}}
+map $proxy_host $cwm_router_host {{
+    default $proxy_host;
+    cwm_cache_router {url.netloc};
+}}'''
+
+
 def get_cache_routing_config(cache_config, tenant_name):
     # Cache responses already carry the shard's status. On a direct origin
     # request replace any origin-supplied value instead of appending another.
@@ -458,8 +531,6 @@ def get_cache_routing_config(cache_config, tenant_name):
             "__TENANT_NAME__": tenant_name,
             "__CACHE_BYPASS_ADD_HEADER__": bypass_header,
         })
-    check = ""
-    condition = "$request_method !~ ^(GET|HEAD)$"
     policy_hash = '""'
     policy = cache_config["cookie_policy"]
     if policy.get("bypassOnCookie") or policy.get("bypassCookieNamePrefixes"):
@@ -472,9 +543,31 @@ def get_cache_routing_config(cache_config, tenant_name):
             local cache = policy.decode_policy({policy_json_literal(policy)})
             return policy.bypass_cookie(cache, ngx.var.http_cookie) and "1" or "0"
         }}'''
-        condition = "$cwmcdn_bypass_cache"
+    else:
+        check = '''set $cwmcdn_bypass_cache 0;
+        if ($request_method !~ ^(GET|HEAD)$) { set $cwmcdn_bypass_cache 1; }'''
+    # Preserve the existing key for unchanged policies. Newly protected paths
+    # and different lifetimes must not reuse objects from a previous policy.
+    paths = cache_config["bypass_paths"]
+    if paths or cache_config["edge_ttl_seconds"] != 3600 or not cache_config["respect_origin_cache_control"]:
+        key_policy = [policy, paths, cache_config["edge_ttl_seconds"], cache_config["respect_origin_cache_control"]]
+        policy_hash = hashlib.sha256(json.dumps(key_policy, sort_keys=True).encode()).hexdigest()
+    for rule in paths:
+        match = rule["match"]
+        assert match["type"] == "glob", "Only glob cache bypass rules are supported"
+        check += f'\n        if ($uri ~ {glob_to_nginx_regex(match["path"])}) {{ set $cwmcdn_bypass_cache 1; }}'
+    if not cache_config["respect_origin_cache_control"]:
+        check += '''
+        set_by_lua_block $cwmcdn_authorized {
+            return ngx.var.http_authorization and "1" or "0"
+        }
+        if ($cwmcdn_authorized) { set $cwmcdn_bypass_cache 1; }'''
+    router = cache_router()
+    proxy = [f"proxy_pass {router.scheme}://cwm_cache_router{router.path};"]
+    if router.scheme == "https":
+        proxy.extend(["proxy_ssl_server_name on;", f"proxy_ssl_name {router.hostname};"])
     return replace_keys(CACHE_ENABLED_LOCATION_CONFIG_TEMPLATE, {
-        "__CDN_CACHE_ROUTER__": CDN_CACHE_ROUTER,
+        "__ROUTER_PROXY__": "\n        ".join(proxy),
         "__TENANT_NAME__": tenant_name,
         "__CACHE_MODE__": cache_config["mode"],
         "__COOKIE_POLICY_HASH__": policy_hash,
@@ -482,7 +575,6 @@ def get_cache_routing_config(cache_config, tenant_name):
         "__CACHE_RESPECT_ORIGIN_CACHE_CONTROL__": "true" if cache_config["respect_origin_cache_control"] else "false",
         "__CACHE_STATUS_HEADER__": cache_config["status_header"] or '""',
         "__CACHE_BYPASS_CHECK__": check,
-        "__CACHE_BYPASS_CONDITION__": condition,
         "__CACHE_BYPASS_ADD_HEADER__": bypass_header,
     })
 
@@ -539,6 +631,7 @@ def lua_policy_header_filter_block(policy_literal):
     return f'''header_filter_by_lua_block {{
             local cwm_policy = require "cwm_policy"
             local policy = cwm_policy.decode_policy({policy_literal})
+            cwm_policy.guard_compression()
             cwm_policy.apply_response_redirect(policy)
         }}'''
 
@@ -717,6 +810,31 @@ def parse_configs(env):
     return list(domains.values()), list(origins.values())
 
 
+# Both native filters include text/html implicitly. Keep the list identical
+# for gzip and Brotli, including responses served directly from the origin.
+COMPRESSIBLE_TYPES = (
+    "text/plain text/css text/javascript text/xml text/markdown "
+    "application/javascript application/json application/ld+json application/vnd.api+json "
+    "application/xml application/rss+xml application/atom+xml application/xhtml+xml "
+    "application/manifest+json image/svg+xml"
+)
+
+
+def get_compression_config(mode):
+    assert mode in ("auto", "br", "gzip", "off"), "Invalid domain compression setting"
+    return f"""set $cwmcdn_compression {mode};
+        gzip {"on" if mode in ("auto", "gzip") else "off"};
+        gzip_vary on;
+        gzip_proxied any;
+        gzip_min_length 1024;
+        gzip_comp_level 4;
+        gzip_types {COMPRESSIBLE_TYPES};
+        brotli {"on" if mode in ("auto", "br") else "off"};
+        brotli_min_length 1024;
+        brotli_comp_level 4;
+        brotli_types {COMPRESSIBLE_TYPES};"""
+
+
 def get_domain_server_config(i, domain, certs_path, tenant_name, access_log_config, cache_config=None, policy_configs=None, proxy_cidrs=()):
     domain = deepcopy(domain)
     assert "NAME" in domain, "NAME must be set in all domain configurations"
@@ -724,6 +842,7 @@ def get_domain_server_config(i, domain, certs_path, tenant_name, access_log_conf
     tls_mode = domain.pop("TLS_MODE", "provided")
     tls_min_version = domain.pop("TLS_MIN_VERSION", "TLSv1.2")
     tls_max_version = domain.pop("TLS_MAX_VERSION", "TLSv1.3")
+    compression = get_compression_config(domain.pop("COMPRESSION", "auto"))
     redirect_http_to_https = parse_bool(domain.pop("REDIRECT_HTTP_TO_HTTPS", "false"))
     assert tls_mode in ("provided", "letsencrypt"), f"Unsupported TLS mode: {tls_mode}"
     protocols = tls_protocols(tls_min_version, tls_max_version)
@@ -767,9 +886,9 @@ def get_domain_server_config(i, domain, certs_path, tenant_name, access_log_conf
         "__SERVER_NGINX_CONFIG__": server_nginx_config,
         "__EXTRA_LOCATION_NGINX_CONFIG__": policy_extra_locations,
         "__POLICY_LOCATION_NGINX_CONFIG__": policy_location_config,
+        "__COMPRESSION_CONFIG__": compression,
         "__CACHE_ROUTING_NGINX_CONFIG__": get_cache_routing_config(cache_config or get_cache_config({}), tenant_name),
         "__LOCATION_NGINX_CONFIG__": location_nginx_config,
-        "__CDN_CACHE_ROUTER__": CDN_CACHE_ROUTER,
         "__ACCESS_LOG_CONFIG__": access_log_config if access_log_config else '',
     })
     if redirect_http_to_https:
@@ -778,9 +897,9 @@ def get_domain_server_config(i, domain, certs_path, tenant_name, access_log_conf
         http_location_config = replace_keys(DOMAIN_HTTP_PROXY_LOCATION_CONFIG_TEMPLATE, {
             "__FRONT_FORWARDING_HEADERS__": forwarding_headers,
             "__TENANT_NAME__": tenant_name,
-            "__CDN_CACHE_ROUTER__": CDN_CACHE_ROUTER,
             "__ACCESS_LOG_CONFIG__": access_log_config if access_log_config else '',
             "__POLICY_LOCATION_NGINX_CONFIG__": policy_location_config,
+            "__COMPRESSION_CONFIG__": compression,
             "__CACHE_ROUTING_NGINX_CONFIG__": get_cache_routing_config(cache_config or get_cache_config({}), tenant_name),
         }).strip()
     http_server_config = replace_keys(DOMAIN_HTTP_CONF_TEMPLATE, {
@@ -790,6 +909,7 @@ def get_domain_server_config(i, domain, certs_path, tenant_name, access_log_conf
         "__EXTRA_LOCATION_NGINX_CONFIG__": policy_extra_locations,
         "__ACME_CHALLENGE_ROOT__": ACME_CHALLENGE_ROOT,
         "__HTTP_LOCATION_CONFIG__": http_location_config,
+        "__ACCESS_LOG_CONFIG__": access_log_config or "",
     })
     return "\n".join([server_config, http_server_config])
 
@@ -890,8 +1010,8 @@ def normalize_origin(origin, index, total_origins):
         "expected_status": parse_int(origin.pop("HEALTHCHECK_EXPECTEDSTATUS", 200), 200, minimum=100, maximum=599),
         "interval": parse_duration_seconds(origin.pop("HEALTHCHECK_INTERVAL", "10s"), "10s"),
         "timeout": parse_duration_seconds(origin.pop("HEALTHCHECK_TIMEOUT", "2s"), "2s"),
-        "healthy_threshold": parse_int(origin.pop("HEALTHCHECK_HEALTHYTHRESHOLD", 2), 2, minimum=1),
-        "unhealthy_threshold": parse_int(origin.pop("HEALTHCHECK_UNHEALTHYTHRESHOLD", 3), 3, minimum=1),
+        "healthy_threshold": parse_int(origin.pop("HEALTHCHECK_HEALTHYTHRESHOLD", 2), 2, minimum=1, maximum=2147483647),
+        "unhealthy_threshold": parse_int(origin.pop("HEALTHCHECK_UNHEALTHYTHRESHOLD", 3), 3, minimum=1, maximum=2147483647),
     }
     assert health["path"].startswith("/"), "Health check path must start with /"
     # TODO: pop other configs here and add to server/location nginx configs
@@ -934,14 +1054,17 @@ def origins_to_lua(origins):
     return "{" + ",".join(lua_origins) + "}"
 
 
-def get_origin_server_config(origins, tenant_name, nginx_resolver_config=""):
+def get_origin_server_config(origins, tenant_name, nginx_resolver_config="", cache_config=None):
     normalized_origins = [normalize_origin(origin, i, len(origins)) for i, origin in enumerate(origins)]
+    cache_config = cache_config or get_cache_config({})
     location_nginx_config = ""
     server_nginx_config = ""
     server_config = ORIGINS_CONF_TEMPLATE
     server_config = replace_keys(server_config, {
         "__TENANT_NAME__": tenant_name,
         "__ORIGINS_LUA__": origins_to_lua(normalized_origins),
+        "__EDGE_SECONDS__": str(cache_config["edge_ttl_seconds"]),
+        "__RESPECT_ORIGIN__": str(cache_config["respect_origin_cache_control"]).lower(),
         "__PROXY_NEXT_UPSTREAM_TRIES__": str(max(len(normalized_origins), 1)),
         "__NGINX_RESOLVER_CONFIG__": nginx_resolver_config,
         "__LOCATION_NGINX_CONFIG__": location_nginx_config,
@@ -951,7 +1074,35 @@ def get_origin_server_config(origins, tenant_name, nginx_resolver_config=""):
 
 
 def get_metrics_server_config():
-    return '''log_by_lua_block {
+    return '''# Hide on the origin hop as well as the client hop.
+proxy_hide_header X-CWMCDN-Internal-Cache;
+map $upstream_http_x_cwmcdn_internal_cache $cdn_shard_status {
+    default unknown;
+    HIT HIT;
+    MISS MISS;
+    EXPIRED EXPIRED;
+    BYPASS BYPASS;
+    STALE STALE;
+    UPDATING UPDATING;
+    REVALIDATED REVALIDATED;
+}
+map "$cdn_layer:$upstream_addr" $cdn_cache_status {
+    default $cdn_shard_status;
+    ~^origin: unknown;
+    "front:127.0.0.1:80" BYPASS;
+    "front:" unknown;
+}
+
+log_by_lua_block {
+    -- Only the front application locations and the internal origin server
+    -- set this marker. Scrapes, ACME and captcha endpoints never set it.
+    if ngx.var.server_port == "9999" then return end
+    local layer = ngx.var.cdn_layer
+    if layer ~= "front" and layer ~= "origin" then return end
+    local status = ngx.var.status:match("^[1-5]%d%d$") or "other"
+    local labels = {layer, status, ngx.var.cdn_cache_status}
+    cdn_requests:inc(1, labels)
+    cdn_bytes:inc(tonumber(ngx.var.body_bytes_sent), labels)
     dofile("/etc/nginx/metrics_log.lua")
 }
 
@@ -976,11 +1127,12 @@ def get_default_conf(certs_path, env):
     return "\n".join([
         LUA_SSL_CONFIG,
         HTTP_HASH_CONFIG,
+        *([cache_router_upstream()] if cache_config["enabled"] else []),
         *get_domains_server_configs(domains, certs_path, tenant_name, domain_access_log_config, cache_config, policy_configs, pop_id, trusted_proxy_cidrs(env)),
         get_origin_server_config(origins, tenant_name, env.get(
             "NGINX_RESOLVER_CONFIG",
             "resolver 8.8.8.8 ipv6=off;"
-        )),
+        ), cache_config),
         get_metrics_server_config()
     ])
 
