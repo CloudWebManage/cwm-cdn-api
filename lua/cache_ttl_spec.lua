@@ -17,10 +17,26 @@ describe("cache TTL", function()
         assert.equal(0, seconds({control = "no-cache"}))
     end)
 
+    it("deducts Age once and rejects ambiguous or expired freshness", function()
+        assert.equal(290, seconds({age = "10"}))
+        assert.equal(30, seconds({control = "max-age=120", age = "90"}))
+        assert.equal(0, seconds({control = "max-age=120", age = "120"}))
+        assert.equal(30, seconds({expires = "1030", age = "90"}))
+        for _, fields in ipairs({
+            {control = "max-age=bad=5"}, {control = "s-maxage=x, max-age=60"},
+            {control = "max-age=5,max-age=10"}, {control = {"S-Maxage=60", "s-maxage=60"}},
+            {expires = "invalid"}, {expires = {"1001", "1002"}}, {expires = "1030", age = "x"},
+            {age = "-1"}, {age = {"1", "2"}},
+        }) do
+            assert.equal(0, seconds(fields))
+            assert.equal(300, seconds(fields, false))
+        end
+    end)
+
     it("overrides freshness only on safe responses", function()
         assert.equal(300, seconds({control = "no-cache, max-age=0", expires = "999"}, false))
         assert.equal(0, seconds({authorization = "0"}, false))
-        assert.equal(0, seconds({cookie = ""}, false))
+        assert.equal(300, seconds({cookie = "analytics=1"}, false))
         for _, fields in ipairs({
             {control = {"public", "Private"}}, {control = "PUBLIC, no-store"},
             {control = 'ext="a, public, b"'}, {set_cookie = "session=x"},

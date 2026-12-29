@@ -131,3 +131,58 @@ describe("cwm_policy", function()
         assert.is_true(cwm_policy.enforce_access(policy, { ngx = ngx_stub() }))
     end)
 end)
+
+describe("compression guard", function()
+    local function encoding(accept, headers, vars, err)
+        local stub = ngx_stub()
+        stub.var = vars or {}
+        stub.var.cwmcdn_compression = stub.var.cwmcdn_compression or "auto"
+        stub.var.http_accept_encoding = accept
+        stub.var.request_method = stub.var.request_method or "GET"
+        stub.resp = {get_headers = function() return headers or {}, err end}
+        stub.req = {
+            clear_header = function(name) if name == "Accept-Encoding" then accept = nil end end,
+            set_header = function(name, value) if name == "Accept-Encoding" then accept = value end end,
+        }
+        cwm_policy.guard_compression(stub)
+        return accept
+    end
+
+    it("allows anonymous HTML and selects the preferred supported coding", function()
+        assert.equal("br", encoding("gzip, br", {}, {sent_http_content_type = "text/html; charset=utf-8"}))
+        assert.equal("gzip", encoding("br;q=0.2, gzip;q=0.8"))
+        assert.equal("br", encoding("GZip;q=0, Br; q=1.0"))
+        assert.equal("gzip", encoding("br;q=0, *;q=0.5"))
+        assert.is_nil(encoding("br;q=0, gzip;q=0"))
+        assert.is_nil(encoding("identity"))
+        assert.is_nil(encoding("gzip;q=0.5,identity;q=1"))
+        assert.is_nil(encoding("br;q=bad"))
+        assert.is_nil(encoding("br;q=01"))
+        assert.is_nil(encoding("br;q=1.001, gzip;q=0.0001"))
+        assert.equal("gzip", encoding("gzip,br;q=0,br"))
+        assert.is_nil(encoding(nil))
+    end)
+
+    it("enforces domain preferences without enabling unsupported encodings", function()
+        assert.equal("gzip", encoding("gzip, br", {}, {cwmcdn_compression = "gzip"}))
+        assert.is_nil(encoding("gzip", {}, {cwmcdn_compression = "br"}))
+        assert.is_nil(encoding("gzip, br", {}, {cwmcdn_compression = "off"}))
+    end)
+
+    it("suppresses both encodings on sensitive, partial or non-transformable responses", function()
+        for _, headers in ipairs({
+            {["cache-control"] = {"public", "No-Transform"}},
+            {["cache-control"] = "Private"}, {["cache-control"] = "no-store"},
+            {["set-cookie"] = "session=test"}, {["content-range"] = "bytes 0-10/15"},
+        }) do
+            assert.is_nil(encoding("br, gzip", headers))
+        end
+        for _, vars in ipairs({
+            {http_cache_control = "no-transform"}, {http_authorization = ""},
+            {http_cookie = "0"}, {http_range = "bytes=0-10"}, {request_method = "POST"},
+        }) do
+            assert.is_nil(encoding("br, gzip", {}, vars))
+        end
+        assert.is_nil(encoding("br, gzip", {}, {}, "truncated"))
+    end)
+end)

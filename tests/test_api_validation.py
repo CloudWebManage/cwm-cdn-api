@@ -29,9 +29,19 @@ def test_validate_cache_config_accepts_safe_fields():
     ({"cache": {"bypassCookieNamePrefixes": ["sid.*"]}}, "bypassCookieNamePrefixes"),
     ({"cache": {"bypassCookieNamePrefixes": ["a; return 200;"]}}, "bypassCookieNamePrefixes"),
     ({"cache": {"statusHeader": "Set-Cookie"}}, "sensitive"),
+    ({"cache": {"statusHeader": "X-CWMCDN-Internal-Cache"}}, "internal"),
+    ({"cache": {"statusHeader": "X-Accel-Expires"}}, "internal"),
     ({"cache": {"edgeTtl": "60"}}, "duration"),
-    ({"cache": {"edgeTtl": "5m"}}, "dynamic TTL"),
-    ({"cache": {"respectOriginCacheControl": False}}, "origin-header override"),
+    ({"cache": {"edgeTtl": "299s"}}, "between"),
+    ({"cache": {"edgeTtl": "31d"}}, "between"),
+    ({"cache": {"edgeTtl": "300s\n"}}, "duration"),
+    ({"cache": {"edgeTtl": "٣٠٠s"}}, "duration"),
+    ({"cache": {"statusHeader": "X-Status\n"}}, "field name"),
+    ({"cache": {"edgeTtl": "2592001s"}}, "between"),
+    ({"cache": {"respectOriginCacheControl": 0}}, "boolean"),
+    ({"cache": {"bypassPaths": [None]}}, "match object"),
+    ({"cache": {"bypassPaths": [{"name": "x", "match": {"type": "glob", "path": "/x;"}}]}}, "unsafe"),
+    ({"cache": {"bypassPaths": [{"name": "x", "match": {"type": "glob", "path": "/x"}}] * 2}}, "unique"),
     ({"security": {"nginxConfig": "return 200;"}}, "Raw/generated config"),
     ({"security": {"rawNginx": "return 200;"}}, "Raw/generated config"),
     ({"redirects": [{"name": "r", "when": {"path": {"type": "regex", "value": "/x"}}, "to": "/y"}]}, "glob"),
@@ -101,3 +111,18 @@ def test_ip_policy_requires_configured_proxy_cidrs(monkeypatch, cidrs):
 def test_tenant_cannot_override_trusted_ip_config():
     with pytest.raises(ValueError, match="platform-managed"):
         validate_tenant_spec({"config": {"trusted_client_ip_enabled": "true"}})
+
+
+@pytest.mark.parametrize("ttl", ["5m", "301s", "30d"])
+def test_dynamic_cache_policy(ttl):
+    validate_tenant_spec({"cache": {
+        "edgeTtl": ttl, "respectOriginCacheControl": False,
+        "bypassPaths": [{"name": "login", "match": {"type": "glob", "path": "/login/*"}}],
+    }})
+
+
+@pytest.mark.parametrize("path", ["/a/./*", "/a/..", "/%2E/", "/a%2fb", "/%5C"])
+def test_bypass_paths_match_operator_validation(path):
+    rule = {"name": "private", "match": {"type": "glob", "path": path}}
+    with pytest.raises(ValueError, match="unsafe path"):
+        validate_tenant_spec({"cache": {"bypassPaths": [rule]}})

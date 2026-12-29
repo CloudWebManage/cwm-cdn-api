@@ -13,6 +13,35 @@ You can see the full list of available configuration options in the following fi
 * App configuration values: [cwm_cdn_api/config.py](cwm_cdn_api/config.py)
 * Web server configuration values: [gunicorn_conf.py](gunicorn_conf.py)
 
+## Response compression
+
+Set `domains[].config.compression` in the tenant spec sent to `/apply`. For
+example, add this to an existing domain alongside its name and TLS settings.
+
+```yaml
+config:
+  compression: auto
+```
+
+| Value | Encoding added by the CDN |
+| --- | --- |
+| `auto` (default) | Negotiate Brotli or gzip with the visitor. Prefer Brotli on a tie. |
+| `br` | Brotli only when accepted |
+| `gzip` | Gzip only when accepted |
+| `"off"` | Disable CDN compression for this domain |
+
+The tenant proxy uses the response MIME type for HTML, CSS, JavaScript, text,
+JSON, XML and SVG. Extensionless URLs, query strings, cache hits, misses and
+direct origin responses qualify. Known lengths below 1,024 bytes are skipped.
+Already encoded responses pass through unchanged. The setting controls
+compression added by the proxy and leaves origin compression in place.
+
+Only GET requests without Authorization, Cookie or Range qualify. The proxy
+skips responses with Set-Cookie, Content-Range, private or no-store and honors
+no-transform on the request or response. For pages that mix secrets and
+visitor input, set `Cache-Control: no-transform` at the origin or disable
+compression for that domain. A cache bypass alone still allows compression.
+
 ## Local Development
 
 Prerequisites:

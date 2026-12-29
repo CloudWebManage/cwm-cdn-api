@@ -119,9 +119,9 @@ def expected_domain_server_config(tenant_nginx_entrypoint, i, certs_path, name, 
         "__SERVER_NGINX_CONFIG__": "",
         "__EXTRA_LOCATION_NGINX_CONFIG__": "",
         "__POLICY_LOCATION_NGINX_CONFIG__": "",
+        "__COMPRESSION_CONFIG__": tenant_nginx_entrypoint.get_compression_config("auto"),
         "__CACHE_ROUTING_NGINX_CONFIG__": tenant_nginx_entrypoint.get_cache_routing_config(tenant_nginx_entrypoint.get_cache_config({}), tenant_name),
         "__LOCATION_NGINX_CONFIG__": "",
-        "__CDN_CACHE_ROUTER__": tenant_nginx_entrypoint.CDN_CACHE_ROUTER,
         "__ACCESS_LOG_CONFIG__": access_log_config,
     })
     if redirect:
@@ -130,9 +130,9 @@ def expected_domain_server_config(tenant_nginx_entrypoint, i, certs_path, name, 
         http_location_config = tenant_nginx_entrypoint.replace_keys(tenant_nginx_entrypoint.DOMAIN_HTTP_PROXY_LOCATION_CONFIG_TEMPLATE, {
             "__FRONT_FORWARDING_HEADERS__": forwarding_headers,
             "__TENANT_NAME__": tenant_name,
-            "__CDN_CACHE_ROUTER__": tenant_nginx_entrypoint.CDN_CACHE_ROUTER,
             "__ACCESS_LOG_CONFIG__": access_log_config,
             "__POLICY_LOCATION_NGINX_CONFIG__": "",
+            "__COMPRESSION_CONFIG__": tenant_nginx_entrypoint.get_compression_config("auto"),
             "__CACHE_ROUTING_NGINX_CONFIG__": tenant_nginx_entrypoint.get_cache_routing_config(tenant_nginx_entrypoint.get_cache_config({}), tenant_name),
         }).strip()
     http_config = tenant_nginx_entrypoint.replace_keys(tenant_nginx_entrypoint.DOMAIN_HTTP_CONF_TEMPLATE, {
@@ -142,8 +142,15 @@ def expected_domain_server_config(tenant_nginx_entrypoint, i, certs_path, name, 
         "__EXTRA_LOCATION_NGINX_CONFIG__": "",
         "__ACME_CHALLENGE_ROOT__": tenant_nginx_entrypoint.ACME_CHALLENGE_ROOT,
         "__HTTP_LOCATION_CONFIG__": http_location_config,
+        "__ACCESS_LOG_CONFIG__": access_log_config,
     })
     return "\n".join([https_config, http_config])
+
+
+def test_compression_config_is_checked_at_render_time(tmp_path, tenant_nginx_entrypoint):
+    domain = {"NAME": "a.test", "CERT": "c", "KEY": "k", "COMPRESSION": "auto; gzip off"}
+    with pytest.raises(AssertionError, match="compression"):
+        tenant_nginx_entrypoint.get_domain_server_config(0, domain, tmp_path, "demo", "access_log off;")
 
 
 def test_get_domain_server_config(tmpdir, tenant_nginx_entrypoint):
@@ -161,7 +168,7 @@ def test_get_domain_server_config(tmpdir, tenant_nginx_entrypoint):
     assert_domain_server_config(i, certs_path, "cert1", "key1")
     assert server_config == expected_domain_server_config(tenant_nginx_entrypoint, i, certs_path, "test.example.com", tenant_name)
     assert "proxy_set_header X-Forwarded-Proto http;" in server_config
-    assert server_config.count(f"proxy_pass {tenant_nginx_entrypoint.CDN_CACHE_ROUTER};") == 2
+    assert server_config.count("proxy_pass http://cwm_cache_router;") == 2
     domain = {
         "NAME": "le.example.com",
         "TLS_MODE": "letsencrypt",
@@ -265,7 +272,7 @@ def test_get_origin_server_config(tenant_nginx_entrypoint):
     ])
     assert server_config == tenant_nginx_entrypoint.replace_keys(tenant_nginx_entrypoint.ORIGINS_CONF_TEMPLATE, {
         "__TENANT_NAME__": tenant_name,
-        "__ORIGINS_LUA__": lua_origins,
+        "__ORIGINS_LUA__": lua_origins, "__EDGE_SECONDS__": "3600", "__RESPECT_ORIGIN__": "true",
         "__PROXY_NEXT_UPSTREAM_TRIES__": "1",
         "__NGINX_RESOLVER_CONFIG__": "",
         "__LOCATION_NGINX_CONFIG__": "",
@@ -354,11 +361,12 @@ def assert_test_default_conf(tenant_nginx_entrypoint, default_conf, certs_path, 
     assert default_conf == "\n".join([
         tenant_nginx_entrypoint.LUA_SSL_CONFIG,
         tenant_nginx_entrypoint.HTTP_HASH_CONFIG,
+        tenant_nginx_entrypoint.cache_router_upstream(),
         tenant_nginx_entrypoint.replace_keys(tenant_nginx_entrypoint.JSON_ESCAPED_LOG_FORMAT, {"__TENANT_NAME__": TEST_TENANT_NAME, "__POP_ID__": "unknown"}),
         expected_domain_server_config(tenant_nginx_entrypoint, 0, certs_path, TEST_DOMAIN0["D0_NAME"], TEST_TENANT_NAME, access_log_config),
         tenant_nginx_entrypoint.replace_keys(tenant_nginx_entrypoint.ORIGINS_CONF_TEMPLATE, {
             "__TENANT_NAME__": TEST_TENANT_NAME,
-            "__ORIGINS_LUA__": lua_origins,
+            "__ORIGINS_LUA__": lua_origins, "__EDGE_SECONDS__": "3600", "__RESPECT_ORIGIN__": "true",
             "__PROXY_NEXT_UPSTREAM_TRIES__": "1",
             "__NGINX_RESOLVER_CONFIG__": nginx_resolver_config,
             "__LOCATION_NGINX_CONFIG__": "",
@@ -409,9 +417,34 @@ def test_cache_env_support_and_disabled_bypass(tenant_nginx_entrypoint, tmpdir):
         "CACHE_STATUS_HEADER": "X-CWM-Cache-Status",
     })
     assert "proxy_pass http://127.0.0.1:80;" in default_conf
-    assert "proxy_pass http://router.cdn-cache;" not in default_conf
+    assert "cwm_cache_router" not in default_conf
     assert 'more_set_headers "X-CWM-Cache-Status: BYPASS";' in default_conf
     assert "proxy_set_header X-CWMCDN-Cache-Enabled false;" in default_conf
+
+
+def test_shared_router_pool(tenant_nginx_entrypoint, tmpdir, monkeypatch):
+    monkeypatch.setattr(tenant_nginx_entrypoint, "CDN_CACHE_ROUTER", "https://router.test:8443")
+    conf = tenant_nginx_entrypoint.get_default_conf(tmpdir, {
+        **TEST_TENANT, **TEST_DOMAIN0, **TEST_ORIGIN0,
+        "D1_NAME": "other.test", "D1_CERT": "cert2", "D1_KEY": "key2",
+    })
+    assert conf.count("upstream cwm_cache_router {") == 1
+    assert "server router.test:8443;" in conf
+    assert "cwm_cache_router router.test:8443;" in conf
+    assert "default $proxy_host;" in conf
+    assert "keepalive " in conf
+    for directive in ('proxy_set_header Connection "";', 'proxy_http_version 1.1;',
+                      'proxy_ssl_name router.test;', 'proxy_pass https://cwm_cache_router;',
+                      'proxy_set_header Host $cwm_router_host;'):
+        assert conf.count(directive) == 4
+
+
+@pytest.mark.parametrize("invalid", ["ftp://router", "http://router:0", "http://router:99999",
+                                     "http://x@router", "http://router/a;return"])
+def test_invalid_router_url(tenant_nginx_entrypoint, monkeypatch, invalid):
+    monkeypatch.setattr(tenant_nginx_entrypoint, "CDN_CACHE_ROUTER", invalid)
+    with pytest.raises(ValueError):
+        tenant_nginx_entrypoint.cache_router_upstream()
 
 
 def test_cache_env_headers_overwrite_client_control(tenant_nginx_entrypoint, tmpdir):
@@ -420,28 +453,32 @@ def test_cache_env_headers_overwrite_client_control(tenant_nginx_entrypoint, tmp
         **TEST_TENANT,
         **TEST_DOMAIN0,
         **TEST_ORIGIN0,
-        "CACHE_EDGE_TTL_SECONDS": "30",
+        "CACHE_EDGE_TTL_SECONDS": "300",
         "CACHE_RESPECT_ORIGIN_CACHE_CONTROL": "false",
         "CACHE_STATUS_HEADER": "X-CWM-Cache-Status",
     })
     assert "proxy_set_header X-CWMCDN-Tenant-Name tenant1;" in default_conf
-    assert "proxy_set_header X-CWMCDN-Cache-Edge-TTL-Seconds 30;" in default_conf
+    assert "proxy_set_header X-CWMCDN-Cache-Edge-TTL-Seconds 300;" in default_conf
     assert "proxy_set_header X-CWMCDN-Cache-Respect-Origin-Cache-Control false;" in default_conf
     assert "proxy_set_header X-CWMCDN-Cache-Status-Header X-CWM-Cache-Status;" in default_conf
     assert "add_header X-CWM-Cache-Status" not in default_conf
     assert 'more_set_headers "X-CWM-Cache-Status: BYPASS";' in default_conf
     assert "bypass_cookie" not in default_conf
-    assert 'proxy_set_header X-CWMCDN-Cache-Cookie-Policy "";' in default_conf
+    assert 'proxy_set_header X-CWMCDN-Cache-Cookie-Policy "";' not in default_conf
 
 
 @pytest.mark.parametrize("cache", [{"bypassOnCookie": True}, {"bypassCookieNamePrefixes": ["wordpress_logged_in_"]}])
-def test_cookie_policy_bypasses_router_on_http_and_https(tenant_nginx_entrypoint, tmpdir, cache):
+@pytest.mark.parametrize("respect", ["true", "false"])
+def test_cookie_policy_bypasses_router_on_http_and_https(tenant_nginx_entrypoint, tmpdir, cache, respect):
     conf = tenant_nginx_entrypoint.get_default_conf(tmpdir, {
         **TEST_TENANT, **TEST_DOMAIN0, **TEST_ORIGIN0,
         "TENANT_POLICY_JSON": json.dumps({"cache": cache}),
+        "CACHE_RESPECT_ORIGIN_CACHE_CONTROL": respect,
         "CACHE_STATUS_HEADER": "X-Cache-Status",
     })
     assert conf.count("policy.bypass_cookie(cache, ngx.var.http_cookie)") == 2
+    assert "or ngx.var.http_cookie" not in conf
+    assert conf.count("if ($cwmcdn_authorized)") == (0 if respect == "true" else 2)
     assert conf.count("if ($cwmcdn_bypass_cache)") == 2
     assert conf.count('more_set_headers "X-Cache-Status: BYPASS";') == 2
     assert "add_header X-Cache-Status" not in conf
@@ -472,6 +509,10 @@ def test_structured_access_log_schema_is_additive(tenant_nginx_entrypoint, tmpdi
         '"pop_id":"pop-a"',
         '"cdn_layer":"front"',
         '"accounting_source":true',
+        '"bytes_sent":$body_bytes_sent',
+        '"bytes_sent_including_headers":$bytes_sent',
+        '"body_bytes_sent":$body_bytes_sent',
+        '"cache_status":"$cdn_cache_status"',
         '"request_path":"$uri"',
         '"request":"$request"',
     ]:
@@ -740,3 +781,54 @@ def test_e2e(testconf):
         subprocess.call([
             "docker", "compose", "-f", "test_tenant_nginx_compose.yaml", "down", "-v"
         ], cwd=os.path.join(os.path.dirname(__file__)))
+
+
+@pytest.mark.parametrize("threshold", [1, 10, 11, 2147483647])
+def test_health_probe_owner_and_limits(tenant_nginx_entrypoint, threshold):
+    config = {"URL": "https://origin.test", "HEALTHCHECK_HEALTHYTHRESHOLD": threshold,
+              "HEALTHCHECK_UNHEALTHYTHRESHOLD": threshold}
+    conf = tenant_nginx_entrypoint.get_origin_server_config([config], "test")
+    assert f"healthy_threshold={threshold},unhealthy_threshold={threshold}" in conf
+    assert conf.index("if ngx.worker.id() ~= 0 then return end") < conf.index("ngx.timer.at(0, check_origin")
+    for name in ("HEALTHCHECK_HEALTHYTHRESHOLD", "HEALTHCHECK_UNHEALTHYTHRESHOLD"):
+        for invalid in (0, -1, 2147483648, "2.5"):
+            with pytest.raises(AssertionError):
+                tenant_nginx_entrypoint.get_origin_server_config([{**config, name: invalid}], "test")
+
+
+def test_cache_policy_key_and_bypass(tenant_nginx_entrypoint):
+    renderer = tenant_nginx_entrypoint
+
+    def key(env, cache=None):
+        config = renderer.get_cache_config(env, {"cache": cache or {}})
+        routing = renderer.get_cache_routing_config(config, "demo")
+        return routing.split("X-CWMCDN-Cache-Cookie-Policy ", 1)[1].split(";", 1)[0]
+
+    assert key({}) == '""'
+    rule = {"name": "login", "match": {"type": "glob", "path": "/login/*"}}
+    assert len({key({}), key({"CACHE_EDGE_TTL_SECONDS": "300"}),
+                key({"CACHE_RESPECT_ORIGIN_CACHE_CONTROL": "false"}),
+                key({}, {"bypassPaths": [rule]})}) == 4
+    with pytest.raises(AssertionError, match="between 300"):
+        key({"CACHE_EDGE_TTL_SECONDS": "299"})
+
+
+@pytest.mark.parametrize("name", ["X-CWMCDN-Internal-Cache", "X-Accel-Expires"])
+def test_internal_headers_cannot_be_public_status(tenant_nginx_entrypoint, name):
+    with pytest.raises(AssertionError, match="Unsafe"):
+        tenant_nginx_entrypoint.get_cache_config({"CACHE_STATUS_HEADER": name})
+
+
+def test_metrics_scopes_and_strips_internal_outcome(tenant_nginx_entrypoint, tmpdir):
+    conf = tenant_nginx_entrypoint.get_default_conf(tmpdir, {
+        **TEST_TENANT, **TEST_DOMAIN0, **TEST_ORIGIN0,
+        "CACHE_STATUS_HEADER": "", "ENABLE_PLATFORM_LOGS": "true",
+        "D0_REDIRECT_HTTP_TO_HTTPS": "true",
+    })
+    assert conf.count("set $cdn_layer front;") == 2
+    assert conf.count("set $cdn_layer origin;") == 1
+    assert conf.count("access_log /var/log/nginx/access.logjson json_escaped;") == 2
+    assert 'local labels = {"layer", "status", "cache_status"}' in conf
+    assert "proxy_hide_header X-CWMCDN-Internal-Cache;" in conf
+    assert '"front:127.0.0.1:80" BYPASS;' in conf
+    assert "cdn_bytes:inc(tonumber(ngx.var.body_bytes_sent), labels)" in conf

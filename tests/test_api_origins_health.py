@@ -144,3 +144,12 @@ def test_origins_health_endpoint_schema(monkeypatch):
         }],
         "msg": None,
     }
+
+
+@pytest.mark.parametrize("field", ["healthyThreshold", "unhealthyThreshold"])
+def test_threshold_range(field):
+    for value in [1, 10, 11, 2147483647]:
+        api.validate_origins([{"url": "https://example.org", "healthCheck": {field: value}}])
+    for value in [0, -1, 2147483648, True, "2", 1.5]:
+        with pytest.raises(ValueError, match=field):
+            api.validate_origins([{"url": "https://example.org", "healthCheck": {field: value}}])

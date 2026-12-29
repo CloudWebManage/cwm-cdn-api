@@ -133,6 +133,61 @@ function M.decode_policy(encoded)
     return decoded
 end
 
+local function coding_weight(params)
+    if params == "" then return 1 end
+    local value = params:match("^;%s*q%s*=%s*(%S+)%s*$")
+    if not value then return 0 end
+    if value == "1" or value:match("^1%.0?0?0?$") then return 1 end
+    if value:match("^0%.%d?%d?%d?$") then return tonumber(value) end
+    return 0
+end
+
+-- Native Brotli prefers br whenever offered. Select a single coding first
+-- so a lower weight (including q=0) cannot override the client's preference.
+local function preferred_encoding(accept, mode)
+    local weights = {}
+    for item in accept:lower():gmatch("[^,]+") do
+        local coding, params = item:match("^%s*([^;%s]+)%s*(.*)$")
+        if coding == "gzip" or coding == "br" or coding == "*" or coding == "identity" then
+            weights[coding] = math.min(weights[coding] or 1, coding_weight(params))
+        end
+    end
+    local br = mode ~= "gzip" and (weights.br or weights["*"]) or 0
+    local gzip = mode ~= "br" and (weights.gzip or weights["*"]) or 0
+    local best = math.max(br, gzip)
+    if best == 0 or (weights.identity or 0) > best then return nil end
+    if br >= gzip then return "br" end
+    return "gzip"
+end
+
+-- Only the visitor-facing response is negotiated. The upstream has already
+-- replied and the cache decision and stored representation remain unchanged.
+function M.guard_compression(ngx_ref)
+    local ngx = ngx_ref or ngx
+    local mode = ngx.var.cwmcdn_compression
+    local accept = ngx.var.http_accept_encoding
+    if not mode or not accept then return end
+    local headers, err = ngx.resp.get_headers()
+    local control = headers["cache-control"] or ""
+    if type(control) == "table" then control = table.concat(control, ",") end
+    control = control:lower()
+    if mode == "off" or err or ngx.var.request_method ~= "GET"
+        or ngx.var.http_authorization or ngx.var.http_cookie or ngx.var.http_range
+        or headers["set-cookie"] or headers["content-range"]
+        or control:find("no-transform", 1, true) or control:find("private", 1, true)
+        or control:find("no-store", 1, true)
+        or (ngx.var.http_cache_control or ""):lower():find("no-transform", 1, true) then
+        ngx.req.clear_header("Accept-Encoding")
+        return
+    end
+    local coding = preferred_encoding(accept, mode)
+    if not coding then
+        ngx.req.clear_header("Accept-Encoding")
+    elseif coding ~= accept then
+        ngx.req.set_header("Accept-Encoding", coding)
+    end
+end
+
 function M.bypass_cookie(cache, cookie)
     if cookie == nil then
         return false

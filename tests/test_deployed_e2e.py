@@ -187,14 +187,14 @@ def test_tenant_edge_requests_and_metrics():
         # verify the data
 
         # cdn edge connections
-        primary_tenant_stream_connections_before = primary_edge_nginx_metrics_before.get('nginx_stream_connections_total', {}).get(f'server_name={tenant_domain}') or 0
-        primary_tenant_stream_connections_after = primary_edge_nginx_metrics_after.get('nginx_stream_connections_total', {}).get(f'server_name={tenant_domain}') or 0
+        primary_tenant_stream_connections_before = primary_edge_nginx_metrics_before.get('nginx_stream_connections_total', {}).get('sni=present') or 0
+        primary_tenant_stream_connections_after = primary_edge_nginx_metrics_after.get('nginx_stream_connections_total', {}).get('sni=present') or 0
         assert primary_tenant_stream_connections_after - primary_tenant_stream_connections_before >= 1, \
-            f'Primary edge nginx stream connections did not increase for tenant {tenant_domain}: before={primary_tenant_stream_connections_before}, after={primary_tenant_stream_connections_after}'
-        secondary_tenant_stream_connections_before = secondary_edge_nginx_metrics_before.get('nginx_stream_connections_total', {}).get(f'server_name={tenant_domain}') or 0
-        secondary_tenant_stream_connections_after = secondary_edge_nginx_metrics_after.get('nginx_stream_connections_total', {}).get(f'server_name={tenant_domain}') or 0
+            f'Primary edge nginx SNI connections did not increase: before={primary_tenant_stream_connections_before}, after={primary_tenant_stream_connections_after}'
+        secondary_tenant_stream_connections_before = secondary_edge_nginx_metrics_before.get('nginx_stream_connections_total', {}).get('sni=present') or 0
+        secondary_tenant_stream_connections_after = secondary_edge_nginx_metrics_after.get('nginx_stream_connections_total', {}).get('sni=present') or 0
         assert secondary_tenant_stream_connections_after - secondary_tenant_stream_connections_before >= 1, \
-            f'Secondary edge nginx stream connections did not increase for tenant {tenant_domain}: before={secondary_tenant_stream_connections_before}, after={secondary_tenant_stream_connections_after}'
+            f'Secondary edge nginx SNI connections did not increase: before={secondary_tenant_stream_connections_before}, after={secondary_tenant_stream_connections_after}'
 
         # tenant front http requests
         primary_tenant_front_requests = primary_tenant_metrics_after.get('nginx_http_requests_total', {}).get(f'host={tenant_domain},status=200') or 0

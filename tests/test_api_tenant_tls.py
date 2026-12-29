@@ -18,6 +18,20 @@ def tenant_spec(**domain_overrides):
     }
 
 
+@pytest.mark.parametrize("mode", ["auto", "gzip", "br", "off"])
+def test_validate_per_domain_compression(mode):
+    api.validate_spec(tenant_spec(config={"compression": mode}))
+
+
+@pytest.mark.parametrize("settings", [
+    {"compression": "on; return 200"}, {"compression": False},
+    {"compression": "br", "COMPRESSION": "off"}, {"COMPRESSION": "bad"},
+])
+def test_reject_invalid_or_ambiguous_compression(settings):
+    with pytest.raises(ValueError, match="compression"):
+        api.validate_spec(tenant_spec(config=settings))
+
+
 @pytest.mark.parametrize("field", [
     "issuerRef",
     "secretName",
@@ -69,6 +83,11 @@ def test_validate_spec_rejects_invalid_letsencrypt_domain(domain, monkeypatch):
     spec = tenant_spec(name=domain, cert=None, key=None, tls={"mode": "letsencrypt"})
     with pytest.raises(ValueError, match="valid customer-owned domain"):
         api.validate_spec(spec)
+
+
+def test_validate_spec_rejects_non_object_domain_config():
+    with pytest.raises(ValueError, match="config must be an object"):
+        api.validate_spec(tenant_spec(config=[]))
 
 
 def test_validate_spec_rejects_non_object_tls():
